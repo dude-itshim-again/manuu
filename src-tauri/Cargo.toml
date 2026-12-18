@@ -1,0 +1,73 @@
+[package]
+name = "manuu"
+version = "0.1.0"
+description = "Local-first Windows launcher and multimodal memory utility"
+authors = ["Sahil Rut"]
+edition = "2021"
+default-run = "manuu"
+
+[lib]
+name = "manuu_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "manuu"
+path = "src/main.rs"
+
+[[bin]]
+name = "embed-worker"
+path = "src/bin/embed_worker.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
+tauri-plugin-global-shortcut = "2"
+rusqlite = { version = "0.44", features = ["bundled"] }
+sqlite-vec = "=0.1.7"
+zerocopy = { version = "0.7", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+xcap = "0.10"
+image = { version = "0.25", default-features = false, features = ["webp", "png", "jpeg"] }
+webp = { version = "0.3", default-features = false }
+regex = "1"
+chrono = { version = "0.4", features = ["clock"] }
+notify = "7"
+notify-debouncer-mini = "0.5"
+walkdir = "2"
+lopdf = "0.34"
+sha2 = "0.10"
+ort = "2.0.0-rc.15"
+tokenizers = { version = "1.0", default-features = false, features = ["bpe", "normalizers", "unicode-scripts", "convert", "regex"] }
+ndarray = "0.17"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "native-tls"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+    "Win32_System_Com",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Accessibility",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Shell",
+    "Win32_System_Variant",
+    "Win32_System_Ole",
+    "Media_Ocr",
+    "Media_SpeechRecognition",
+    "Graphics_Imaging",
+    "Storage_Streams",
+    "Security_Cryptography",
+] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
