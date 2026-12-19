@@ -153,7 +153,41 @@ interface LlmHealthResult {
   error: string | null;
 }
 
-type DashTab = "folders" | "workflows" | "snippets" | "plugins" | "privacy" | "health" | "llm";
+interface WorkspaceRecord {
+  id: number;
+  name: string;
+  layout_json: string;
+  updated_at: string;
+}
+
+interface SavedWindow {
+  exe_name: string;
+  title: string;
+  app_url: string | null;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+type DashTab =
+  | "folders"
+  | "workflows"
+  | "workspaces"
+  | "snippets"
+  | "plugins"
+  | "privacy"
+  | "health"
+  | "llm";
+
+function parseWorkspaceWindows(layoutJson: string): SavedWindow[] {
+  try {
+    const parsed = JSON.parse(layoutJson);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
 
 function previewSnippetPlaceholders(body: string): string {
   const now = new Date();
@@ -307,6 +341,13 @@ export function Dashboard() {
   const [autoPasteSnippets, setAutoPasteSnippets] = useState(true);
   const [pluginsList, setPluginsList] = useState<DiscoveredPlugin[]>([]);
 
+  // Stage 12: Workspaces & Bookmarks
+  const [workspacesList, setWorkspacesList] = useState<WorkspaceRecord[]>([]);
+  const [wsNameInput, setWsNameInput] = useState("");
+  const [renamingWsId, setRenamingWsId] = useState<number | null>(null);
+  const [renamingWsValue, setRenamingWsValue] = useState("");
+  const [bookmarkCount, setBookmarkCount] = useState<number>(0);
+
   // Stage 10: Local LLM & Daily Recap
   const [llmBaseUrl, setLlmBaseUrl] = useState("http://127.0.0.1:11434/v1");
   const [llmModel, setLlmModel] = useState("qwen2.5:3b");
@@ -329,6 +370,8 @@ export function Dashboard() {
         snipList,
         plugList,
         autoPaste,
+        wsList,
+        bmCount,
       ] = await Promise.all([
         invoke<WatchedFolderInfo[]>("list_watched_folders"),
         invoke<IndexStats>("get_index_stats"),
@@ -339,6 +382,8 @@ export function Dashboard() {
         invoke<SnippetRecord[]>("list_snippets"),
         invoke<DiscoveredPlugin[]>("list_plugins"),
         invoke<boolean>("get_auto_paste_snippets"),
+        invoke<WorkspaceRecord[]>("list_workspaces"),
+        invoke<number>("get_bookmark_count"),
       ]);
       setFolders(folderList);
       setStats(indexStats);
@@ -349,6 +394,8 @@ export function Dashboard() {
       setSnippetsList(snipList);
       setPluginsList(plugList);
       setAutoPasteSnippets(autoPaste);
+      setWorkspacesList(wsList);
+      setBookmarkCount(bmCount);
       setRecordingTarget((curr) => {
         if (curr !== "launcher") setLauncherHotkeyInput(hk.launcher);
         if (curr !== "voice") setVoiceHotkeyInput(hk.voice);
@@ -845,6 +892,66 @@ export function Dashboard() {
     }
   };
 
+  const handleSaveWorkspaceNow = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = wsNameInput.trim();
+    if (!trimmed) return;
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const saved = await invoke<WorkspaceRecord>("save_workspace_now", { name: trimmed });
+      const winCount = parseWorkspaceWindows(saved.layout_json).length;
+      setWsNameInput("");
+      setStatusMsg(`Saved workspace "${saved.name}" with ${winCount} window(s).`);
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleRestoreWorkspace = async (ws: WorkspaceRecord) => {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await invoke<{ total: number; restored: number; launched: number }>(
+        "restore_workspace_by_id",
+        { id: ws.id },
+      );
+      setStatusMsg(
+        `Restored "${ws.name}": ${res.restored}/${res.total} window(s) positioned (${res.launched} launched).`,
+      );
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleRenameWorkspace = async (e: React.FormEvent, id: number) => {
+    e.preventDefault();
+    const trimmed = renamingWsValue.trim();
+    if (!trimmed) return;
+    setErrorMsg(null);
+    try {
+      await invoke("rename_workspace", { id, newName: trimmed });
+      setRenamingWsId(null);
+      setRenamingWsValue("");
+      setStatusMsg(`Renamed workspace to "${trimmed}".`);
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleDeleteWorkspace = async (ws: WorkspaceRecord) => {
+    setErrorMsg(null);
+    try {
+      await invoke("delete_workspace", { id: ws.id });
+      setStatusMsg(`Deleted workspace "${ws.name}".`);
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
   const loadRecentLogs = async () => {
     try {
       const lines = await invoke<string[]>("get_recent_logs", { lines: 120 });
@@ -1033,11 +1140,11 @@ export function Dashboard() {
             </span>
           </div>
           <div className="stat-card">
-            <span className="stat-label">Clipboard &amp; Macros</span>
+            <span className="stat-label">Clips / Macros / BM</span>
             <strong className="stat-value">
-              {stats.clipboard_count} / {stats.workflows_count}
+              {stats.clipboard_count} / {stats.workflows_count} / {bookmarkCount}
             </strong>
-            <span className="stat-sub">clips / workflows</span>
+            <span className="stat-sub">clips / workflows / bookmarks</span>
           </div>
           <div className="stat-card">
             <span className="stat-label">Semantic Engine</span>
@@ -1067,6 +1174,15 @@ export function Dashboard() {
           onClick={() => setActiveTab("workflows")}
         >
           Workflows ({workflows.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "workspaces"}
+          className={`dash-tab${activeTab === "workspaces" ? " active" : ""}`}
+          onClick={() => setActiveTab("workspaces")}
+        >
+          Workspaces ({workspacesList.length})
         </button>
         <button
           type="button"
@@ -2071,6 +2187,123 @@ export function Dashboard() {
                   </div>
                 </div>
               ))
+            )}
+          </div>
+        </section>
+      )}
+
+      {activeTab === "workspaces" && (
+        <section className="watched-section">
+          <div className="section-header">
+            <div>
+              <h2 className="section-title">Saved Window Workspaces</h2>
+              <p className="section-desc">
+                Capture visible window positions and apps, then restore them anytime with{" "}
+                <code>ws &lt;name&gt;</code> or <code>restore &lt;name&gt;</code>. Browser
+                bookmarks indexed: <strong>{bookmarkCount}</strong> (search via{" "}
+                <code>bm: &lt;query&gt;</code>).
+              </p>
+            </div>
+          </div>
+
+          <form className="add-folder-form" onSubmit={(e) => void handleSaveWorkspaceNow(e)}>
+            <input
+              type="text"
+              className="dash-input"
+              placeholder='Workspace name (e.g. "coding", "research")'
+              value={wsNameInput}
+              onChange={(e) => setWsNameInput(e.target.value)}
+            />
+            <button type="submit" className="dash-btn primary" disabled={!wsNameInput.trim()}>
+              Snapshot Current Windows
+            </button>
+          </form>
+
+          <div className="folder-list">
+            {workspacesList.length === 0 ? (
+              <div className="empty-folders">
+                No workspaces saved yet. Arrange your windows and click &ldquo;Snapshot Current
+                Windows&rdquo; or type <code>ws save coding</code> in the command bar.
+              </div>
+            ) : (
+              workspacesList.map((ws) => {
+                const windows = parseWorkspaceWindows(ws.layout_json);
+                return (
+                  <div key={ws.id} className="folder-row">
+                    <div className="folder-main">
+                      {renamingWsId === ws.id ? (
+                        <form
+                          className="add-folder-form"
+                          onSubmit={(e) => void handleRenameWorkspace(e, ws.id)}
+                        >
+                          <input
+                            type="text"
+                            className="dash-input"
+                            value={renamingWsValue}
+                            onChange={(e) => setRenamingWsValue(e.target.value)}
+                            autoFocus
+                          />
+                          <button type="submit" className="dash-btn small primary">
+                            Save
+                          </button>
+                          <button
+                            type="button"
+                            className="dash-btn small"
+                            onClick={() => {
+                              setRenamingWsId(null);
+                              setRenamingWsValue("");
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </form>
+                      ) : (
+                        <div className="folder-path">
+                          <span className="wf-trigger-badge">ws {ws.name}</span>{" "}
+                          <span className="wf-desc-inline">
+                            {windows.length} window(s) · {formatRelativeTime(ws.updated_at)}
+                          </span>
+                        </div>
+                      )}
+                      <div className="ws-windows-list">
+                        {windows.map((w, idx) => (
+                          <span key={`${ws.id}-${idx}`} className="folder-pill">
+                            {w.exe_name}
+                            {w.title ? `: ${w.title.slice(0, 34)}` : ""} ({w.width}×{w.height} @{" "}
+                            {w.x},{w.y})
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="folder-actions">
+                      <button
+                        type="button"
+                        className="dash-btn small primary"
+                        onClick={() => void handleRestoreWorkspace(ws)}
+                      >
+                        Restore
+                      </button>
+                      <button
+                        type="button"
+                        className="dash-btn small"
+                        onClick={() => {
+                          setRenamingWsId(ws.id);
+                          setRenamingWsValue(ws.name);
+                        }}
+                      >
+                        Rename
+                      </button>
+                      <button
+                        type="button"
+                        className="dash-btn small danger"
+                        onClick={() => void handleDeleteWorkspace(ws)}
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
             )}
           </div>
         </section>

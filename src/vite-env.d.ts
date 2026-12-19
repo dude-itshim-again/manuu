@@ -1,3 +1,1 @@
-import Dashboard from "./Dashboard"
-
-open Dashboard
+/// <reference types="vite/client" />

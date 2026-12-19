@@ -1524,3 +1524,113 @@ body,
   pointer-events: none;
   z-index: 5;
 }
+
+/* Stage 12: LAN Phone Drop, Bookmarks & Workspaces */
+.kind-landrop {
+  background: rgba(56, 189, 248, 0.18);
+  color: #7dd3fc;
+}
+
+.kind-bookmark {
+  background: rgba(251, 191, 36, 0.18);
+  color: #fcd34d;
+}
+
+.kind-workspace {
+  background: rgba(168, 85, 247, 0.2);
+  color: #d8b4fe;
+}
+
+.file-icon-box.is-bookmark {
+  background: rgba(251, 191, 36, 0.14);
+  border-color: rgba(251, 191, 36, 0.32);
+  color: #fcd34d;
+}
+
+.landrop-card {
+  margin: 0 12px 10px;
+  padding: 12px;
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.84);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  display: flex;
+  gap: 14px;
+  align-items: center;
+}
+
+.landrop-qr-wrap {
+  flex: 0 0 auto;
+  width: 124px;
+  height: 124px;
+  padding: 6px;
+  border-radius: 10px;
+  background: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.landrop-qr-img {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.landrop-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.landrop-url {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11.5px;
+  color: #7dd3fc;
+  word-break: break-all;
+}
+
+.landrop-sub {
+  font-size: 12px;
+  color: #cbd5e1;
+  line-height: 1.4;
+}
+
+.landrop-events {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.landrop-event-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: rgba(34, 197, 94, 0.16);
+  border: 1px solid rgba(34, 197, 94, 0.35);
+  color: #86efac;
+}
+
+.landrop-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.danger-pill {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: rgba(239, 68, 68, 0.4);
+  color: #fca5a5;
+}
+
+.danger-pill:hover {
+  background: rgba(239, 68, 68, 0.28);
+}
+
+.ws-windows-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}

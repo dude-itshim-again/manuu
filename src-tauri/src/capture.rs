@@ -749,7 +749,7 @@ fn active_foreground_window() -> Option<ActiveWindowInfo> {
     None
 }
 
-fn is_browser_process(app_name: &str) -> bool {
+pub(crate) fn is_browser_process(app_name: &str) -> bool {
     matches!(
         app_name.trim().to_lowercase().as_str(),
         "brave.exe" | "msedge.exe" | "chrome.exe"
@@ -816,7 +816,7 @@ fn normalize_extracted_url(raw: &str) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn extract_browser_url_with_timeout(hwnd_raw: isize, timeout: Duration) -> Option<String> {
+pub(crate) fn extract_browser_url_with_timeout(hwnd_raw: isize, timeout: Duration) -> Option<String> {
     let (tx, rx) = mpsc::sync_channel::<Option<String>>(1);
     let _ = std::thread::Builder::new()
         .name("manuu-uia".to_string())
@@ -828,7 +828,7 @@ fn extract_browser_url_with_timeout(hwnd_raw: isize, timeout: Duration) -> Optio
 }
 
 #[cfg(not(windows))]
-fn extract_browser_url_with_timeout(_hwnd_raw: isize, _timeout: Duration) -> Option<String> {
+pub(crate) fn extract_browser_url_with_timeout(_hwnd_raw: isize, _timeout: Duration) -> Option<String> {
     None
 }
 

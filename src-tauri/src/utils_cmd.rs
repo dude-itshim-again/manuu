@@ -21,7 +21,7 @@ pub fn evaluate_inline_utility(input: &str) -> Option<UtilityResult> {
     let lower = trimmed.to_lowercase();
     for reserved in [
         "open ", "launch ", "reopen ", "go to ", "show ", "kill ", "shell ", ">", "file:",
-        "screen:", "clip:", "snip:", "?", "ask:", "!",
+        "screen:", "clip:", "snip:", "bm:", "?", "ask:", "!",
     ] {
         if lower.starts_with(reserved) {
             return None;

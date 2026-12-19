@@ -6,7 +6,12 @@ use manuu_lib::backup;
 use manuu_lib::capture::is_blocked_by_privacy_rules;
 use manuu_lib::db::{self, MemorySearchHit, SearchScope};
 use manuu_lib::embeddings::TextEmbedderCache;
+use manuu_lib::bookmarks::{
+    match_bookmarks_in_memory, parse_chromium_bookmarks_json, BookmarkCache,
+};
+use manuu_lib::landrop::{sanitize_upload_filename, verify_session_token};
 use manuu_lib::plugins::{self, PluginManifest};
+use manuu_lib::workspaces::SavedWindow;
 use manuu_lib::rag::{build_cited_context, validate_localhost_url};
 use manuu_lib::router::{
     find_alias_by_trigger, is_workflow_step_guarded, normalize_query, parse_ask_query,
@@ -473,6 +478,139 @@ fn plugin_manifest_validation_and_default_untrusted_gate() {
     db::set_plugin_trust(&conn, "ip-info", true).expect("trust ip-info");
     let after = plugins::discover_plugins(&conn, &plugins_root);
     assert!(after[0].trusted);
+
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn landrop_token_verification_and_filename_sanitization() {
+    let token = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4";
+    assert!(verify_session_token(&format!("/s/{token}"), token));
+    assert!(verify_session_token(&format!("/s/{token}/upload"), token));
+    assert!(verify_session_token(&format!("/s/{token}/text?x=1"), token));
+    assert!(!verify_session_token("/s/wrongtoken", token));
+    assert!(!verify_session_token(&format!("/s/{token}extra"), token));
+    assert!(!verify_session_token("/upload", token));
+
+    assert_eq!(sanitize_upload_filename("../../etc/passwd"), "passwd");
+    assert_eq!(sanitize_upload_filename("..\\..\\evil:file?.txt"), "evilfile.txt");
+    let blank = sanitize_upload_filename("   ");
+    assert!(blank.starts_with("drop_") && blank.ends_with(".bin"));
+    assert_eq!(sanitize_upload_filename("CON.txt"), "drop_CON.txt");
+    assert_eq!(sanitize_upload_filename("photo_2026.jpg"), "photo_2026.jpg");
+}
+
+#[test]
+fn chromium_bookmarks_recursive_parser_and_db_fts() {
+    let dir = temp_test_dir("bookmarks");
+    let sample = r#"{
+      "version": 1,
+      "roots": {
+        "bookmark_bar": {
+          "type": "folder",
+          "name": "Bookmarks bar",
+          "children": [
+            {
+              "type": "url",
+              "name": "Rust Docs",
+              "url": "https://doc.rust-lang.org/book/"
+            },
+            {
+              "type": "folder",
+              "name": "Work",
+              "children": [
+                {
+                  "type": "url",
+                  "name": "Architecture RFC",
+                  "url": "https://example.com/rfc"
+                }
+              ]
+            }
+          ]
+        },
+        "other": {
+          "type": "folder",
+          "name": "Other",
+          "children": [
+            {
+              "type": "url",
+              "name": "Local Grafana",
+              "url": "http://127.0.0.1:3000/"
+            }
+          ]
+        }
+      }
+    }"#;
+
+    let parsed = parse_chromium_bookmarks_json("Brave", sample);
+    assert_eq!(parsed.len(), 3);
+    assert!(parsed
+        .iter()
+        .any(|b| b.title == "Architecture RFC" && b.folder_path.contains("Work")));
+
+    let cache = BookmarkCache(std::sync::RwLock::new(parsed.clone()));
+    let mem_hits = match_bookmarks_in_memory(&cache, "grafana", 5);
+    assert_eq!(mem_hits.len(), 1);
+    assert_eq!(mem_hits[0].url, "http://127.0.0.1:3000/");
+
+    let db_path = dir.join("memory.db");
+    let conn = db::init_db(&db_path).expect("init_db");
+    db::replace_bookmarks(&conn, &parsed).expect("replace_bookmarks");
+    let fts_hits = db::search_bookmarks_fts(&conn, "Architecture", 5).expect("search_bookmarks_fts");
+    assert_eq!(fts_hits.len(), 1);
+    assert_eq!(fts_hits[0].source_path.as_deref(), Some("https://example.com/rfc"));
+
+    drop(conn);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn workspace_json_and_sqlite_round_trip() {
+    let dir = temp_test_dir("workspaces");
+    let db_path = dir.join("memory.db");
+    let conn = db::init_db(&db_path).expect("init_db");
+
+    let layout = vec![
+        SavedWindow {
+            exe_path: "C:\\Windows\\System32\\notepad.exe".to_string(),
+            exe_name: "notepad.exe".to_string(),
+            title: "notes.txt - Notepad".to_string(),
+            app_url: None,
+            x: 100,
+            y: 120,
+            width: 800,
+            height: 600,
+        },
+        SavedWindow {
+            exe_path: "C:\\Program Files\\BraveSoftware\\Brave-Browser\\Application\\brave.exe".to_string(),
+            exe_name: "brave.exe".to_string(),
+            title: "WhatsApp".to_string(),
+            app_url: Some("https://web.whatsapp.com".to_string()),
+            x: 920,
+            y: 120,
+            width: 900,
+            height: 700,
+        },
+    ];
+    let layout_json = serde_json::to_string(&layout).expect("serialize layout");
+    let saved = db::upsert_workspace(&conn, "coding", &layout_json).expect("upsert_workspace");
+    assert_eq!(saved.name, "coding");
+
+    let found = db::find_workspace_by_name(&conn, "CODING")
+        .expect("find_workspace_by_name")
+        .expect("workspace exists");
+    let decoded: Vec<SavedWindow> =
+        serde_json::from_str(&found.layout_json).expect("deserialize layout");
+    assert_eq!(decoded, layout);
+
+    db::rename_workspace(&conn, found.id, "focus").expect("rename_workspace");
+    let all = db::list_workspaces(&conn).expect("list_workspaces");
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].name, "focus");
+
+    db::delete_workspace(&conn, found.id).expect("delete_workspace");
+    assert!(db::list_workspaces(&conn).expect("list_workspaces").is_empty());
 
     drop(conn);
     let _ = std::fs::remove_dir_all(&dir);

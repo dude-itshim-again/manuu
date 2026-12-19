@@ -86,10 +86,28 @@ interface ExecuteResult {
   memory_hits: MemorySearchHit[];
 }
 
+interface LanDropSessionDto {
+  session_id: number;
+  url: string;
+  svg_qr: string;
+  expires_at: string;
+  share_mode: string;
+  share_label: string;
+  download_dir: string;
+}
+
+interface LanDropReceivedEvent {
+  session_id: number;
+  kind: string;
+  label: string;
+  saved_path: string | null;
+}
+
 const BASE_WIDTH = 640;
 const BASE_HEIGHT = 72;
 const MAX_HEIGHT = 480;
 const MAX_RAG_HEIGHT = 520;
+const LANDROP_CARD_HEIGHT = 310;
 const ALIAS_ROW_HEIGHT = 42;
 const MEMORY_ROW_HEIGHT = 82;
 const CONFIRM_BAR_HEIGHT = 56;
@@ -142,6 +160,7 @@ function detectScopeLabel(query: string): string | null {
   if (lower.startsWith("screen:")) return "Screens";
   if (lower.startsWith("clip:")) return "Clipboard";
   if (lower.startsWith("snip:")) return "Snippets";
+  if (lower.startsWith("bm:")) return "Bookmarks";
   return null;
 }
 
@@ -175,6 +194,8 @@ function suggestionBadgeLabel(item: SuggestionItem): string {
   if (item.kind === "workflow") return "Workflow";
   if (item.kind === "snippet") return "Snippet";
   if (item.kind === "plugin") return "Plugin";
+  if (item.kind === "workspace") return "Workspace";
+  if (item.kind === "bookmark") return "Bookmark";
   return "Action";
 }
 
@@ -190,6 +211,8 @@ export function App() {
   const [isListening, setIsListening] = useState(false);
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [ragState, setRagState] = useState<RagState>(EMPTY_RAG_STATE);
+  const [lanDropSession, setLanDropSession] = useState<LanDropSessionDto | null>(null);
+  const [lanDropEvents, setLanDropEvents] = useState<LanDropReceivedEvent[]>([]);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const shownAtRef = useRef<number>(0);
@@ -199,6 +222,8 @@ export function App() {
   const ragRequestRef = useRef<number>(0);
   const ragStreamingRef = useRef<boolean>(false);
   ragStreamingRef.current = ragState.streaming;
+  const lanDropSessionRef = useRef<LanDropSessionDto | null>(null);
+  lanDropSessionRef.current = lanDropSession;
 
   const syncWindowHeight = useCallback(
     async (opts: {
@@ -210,6 +235,7 @@ export function App() {
       hasNotice: boolean;
       hasPreview: boolean;
       hasRag: boolean;
+      hasLanDrop: boolean;
     }) => {
       const win = getCurrentWindow();
       let targetHeight = BASE_HEIGHT;
@@ -218,6 +244,8 @@ export function App() {
         targetHeight = MAX_HEIGHT;
       } else if (opts.hasRag) {
         targetHeight = MAX_RAG_HEIGHT;
+      } else if (opts.hasLanDrop) {
+        targetHeight = BASE_HEIGHT + LANDROP_CARD_HEIGHT;
       } else {
         let extra = 0;
         if (opts.hasConfirm) {
@@ -266,10 +294,13 @@ export function App() {
       setIsListening(false);
       setVoiceError(null);
       setRagState(EMPTY_RAG_STATE);
+      setLanDropSession(null);
+      setLanDropEvents([]);
       ragRequestRef.current = 0;
       const win = getCurrentWindow();
       await win.setSize(new LogicalSize(BASE_WIDTH, BASE_HEIGHT));
       await win.hide();
+      void invoke("stop_landrop").catch(() => {});
       void invoke("cancel_ask").catch(() => {});
       void invoke("unload_text_embedder").catch(() => {});
       if (pending) {
@@ -398,6 +429,47 @@ export function App() {
     [hideWindow],
   );
 
+  const sendToPhone = useCallback(
+    async (kind: "file" | "text", target: string) => {
+      setSuggestions([]);
+      setMemoryHits([]);
+      setTier2Preview(null);
+      setUtilityResult(null);
+      setRagState(EMPTY_RAG_STATE);
+      try {
+        const session = await invoke<LanDropSessionDto>("start_landrop_share", {
+          kind,
+          target,
+        });
+        setLanDropSession(session);
+        setLanDropEvents([]);
+      } catch (err) {
+        setVoiceError(String(err));
+      }
+    },
+    [],
+  );
+
+  const stopLanDrop = useCallback(async () => {
+    setLanDropSession(null);
+    setLanDropEvents([]);
+    await invoke("stop_landrop").catch(() => {});
+    focusInput();
+  }, [focusInput]);
+
+  const openBookmarkHit = useCallback(
+    async (url: string) => {
+      try {
+        await invoke("open_bookmark_url", { url });
+      } catch (err) {
+        console.error("open_bookmark_url failed:", err);
+      } finally {
+        await hideWindow();
+      }
+    },
+    [hideWindow],
+  );
+
   const runCommand = useCallback(
     async (commandText: string) => {
       const trimmed = commandText.trim();
@@ -416,6 +488,17 @@ export function App() {
         const res = await invoke<ExecuteResult>("execute_query", { input: trimmed });
         if (res.action === "ask_memory" && res.target) {
           await startAskMemory(res.target);
+          return;
+        }
+        if (res.action === "landrop" && res.target) {
+          const parsed = JSON.parse(res.target) as LanDropSessionDto;
+          setSuggestions([]);
+          setMemoryHits([]);
+          setTier2Preview(null);
+          setUtilityResult(null);
+          setRagState(EMPTY_RAG_STATE);
+          setLanDropSession(parsed);
+          setLanDropEvents([]);
           return;
         }
         if (res.status === "confirm_required" && res.action_id && res.summary) {
@@ -463,6 +546,8 @@ export function App() {
       setPendingConfirm(null);
       setVoiceError(null);
       setRagState(EMPTY_RAG_STATE);
+      setLanDropSession(null);
+      setLanDropEvents([]);
       ragRequestRef.current = 0;
       void syncWindowHeight({
         aliasCount: 0,
@@ -473,8 +558,21 @@ export function App() {
         hasNotice: false,
         hasPreview: false,
         hasRag: false,
+        hasLanDrop: false,
       });
       focusInput();
+    }).then((u) => unlisteners.push(u));
+
+    listen<LanDropReceivedEvent>("landrop-received", (event) => {
+      if (lanDropSessionRef.current && event.payload.session_id === lanDropSessionRef.current.session_id) {
+        setLanDropEvents((prev) => [event.payload, ...prev].slice(0, 6));
+      }
+    }).then((u) => unlisteners.push(u));
+
+    listen<number>("landrop-stopped", (event) => {
+      if (lanDropSessionRef.current && event.payload === lanDropSessionRef.current.session_id) {
+        setLanDropSession(null);
+      }
     }).then((u) => unlisteners.push(u));
 
     listen<{ request_id: number; sources: RagSourceItem[] }>("rag_sources", (event) => {
@@ -584,7 +682,8 @@ export function App() {
       lower.startsWith("file:") ||
       lower.startsWith("screen:") ||
       lower.startsWith("clip:") ||
-      lower.startsWith("snip:");
+      lower.startsWith("snip:") ||
+      lower.startsWith("bm:");
 
     if (!hasScopePrefix) {
       invoke<UtilityResult | null>("evaluate_utility", { input: trimmed })
@@ -626,10 +725,13 @@ export function App() {
             setTier2Preview(null);
             setMemoryHits([]);
           } else {
-            const delay = lower.startsWith("clip:") || lower.startsWith("snip:") ? 40 : 150;
+            const delay =
+              lower.startsWith("clip:") || lower.startsWith("snip:") || lower.startsWith("bm:")
+                ? 40
+                : 150;
             searchTimer = window.setTimeout(() => {
               Promise.all([
-                lower.startsWith("clip:") || lower.startsWith("snip:")
+                lower.startsWith("clip:") || lower.startsWith("snip:") || lower.startsWith("bm:")
                   ? Promise.resolve(null)
                   : invoke<Tier2Preview | null>("resolve_tier2_preview", { input: trimmed }),
                 invoke<MemorySearchHit[]>("search_memory", { query: trimmed, limit: 8 }),
@@ -679,6 +781,7 @@ export function App() {
       hasNotice: Boolean(voiceError),
       hasPreview: Boolean(previewHit),
       hasRag: ragState.active,
+      hasLanDrop: Boolean(lanDropSession),
     });
   }, [
     suggestions.length,
@@ -689,6 +792,7 @@ export function App() {
     voiceError,
     previewHit,
     ragState.active,
+    lanDropSession,
     syncWindowHeight,
   ]);
 
@@ -735,6 +839,8 @@ export function App() {
       e.preventDefault();
       if (previewHit) {
         setPreviewHit(null);
+      } else if (lanDropSession) {
+        void stopLanDrop();
       } else if (ragStreamingRef.current) {
         void invoke("cancel_ask").catch(() => {});
       } else if (pendingConfirm) {
@@ -792,6 +898,8 @@ export function App() {
         if (hit) {
           if (hit.result_kind === "file") {
             void openFileHit(hit);
+          } else if (hit.result_kind === "bookmark" && hit.source_path) {
+            void openBookmarkHit(hit.source_path);
           } else if (hit.result_kind === "snippet" && hit.source_path) {
             void runCommand(`!${hit.source_path}`);
           } else if (hit.result_kind === "plugin" && (hit.file_path || hit.source_path)) {
@@ -974,7 +1082,59 @@ export function App() {
         </div>
       )}
 
-      {ragState.active && (
+      {lanDropSession && (
+        <section className="landrop-card" aria-label="Zero-App LAN Phone Drop">
+          <div className="landrop-qr-wrap">
+            <img
+              src={`data:image/svg+xml;utf8,${encodeURIComponent(lanDropSession.svg_qr)}`}
+              alt="Scan QR from phone browser"
+              className="landrop-qr-img"
+            />
+          </div>
+          <div className="landrop-info">
+            <div className="landrop-head">
+              <span className="kind-badge kind-landrop">LAN Drop</span>
+              <strong className="landrop-share-label" title={lanDropSession.share_label}>
+                {lanDropSession.share_label}
+              </strong>
+            </div>
+            <p className="landrop-url">{lanDropSession.url}</p>
+            <p className="landrop-sub">
+              Scan from phone on same Wi-Fi · Uploads save to{" "}
+              <code>Downloads\OmniDrops</code> · Auto-stops in 5m
+            </p>
+            {lanDropEvents.length > 0 && (
+              <div className="landrop-events">
+                {lanDropEvents.map((ev, i) => (
+                  <span key={i} className="landrop-event-pill">
+                    ✓ Received {ev.kind}: {ev.label}
+                  </span>
+                ))}
+              </div>
+            )}
+            <div className="landrop-actions">
+              <button
+                type="button"
+                className="copy-button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => void invoke("copy_clipboard_item", { text: lanDropSession.url })}
+              >
+                Copy URL
+              </button>
+              <button
+                type="button"
+                className="copy-button danger-pill"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => void stopLanDrop()}
+              >
+                Stop Transfer
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {!lanDropSession && ragState.active && (
         <section className="rag-panel" aria-label="Local RAG Answer">
           <div className="rag-header">
             <div className="rag-title-group">
@@ -1054,7 +1214,7 @@ export function App() {
         </section>
       )}
 
-      {!ragState.active && utilityResult && (
+      {!lanDropSession && !ragState.active && utilityResult && (
         <div
           className="utility-card"
           onMouseDown={(e) => {
@@ -1138,6 +1298,7 @@ export function App() {
             const isClip = hit.result_kind === "clip";
             const isSnippet = hit.result_kind === "snippet";
             const isPlugin = hit.result_kind === "plugin";
+            const isBookmark = hit.result_kind === "bookmark";
 
             return (
               <li
@@ -1175,14 +1336,22 @@ export function App() {
                       {(hit.file_type ?? "FILE").toUpperCase()}
                     </span>
                   </button>
-                ) : isClip || isSnippet || isPlugin ? (
+                ) : isClip || isSnippet || isPlugin || isBookmark ? (
                   <button
                     type="button"
-                    className={`file-icon-box ${isSnippet ? "is-snippet" : isPlugin ? "is-plugin" : "is-clip"}`}
-                    title={isSnippet ? "Expand & paste snippet" : "Copy item"}
+                    className={`file-icon-box ${isSnippet ? "is-snippet" : isPlugin ? "is-plugin" : isBookmark ? "is-bookmark" : "is-clip"}`}
+                    title={
+                      isSnippet
+                        ? "Expand & paste snippet"
+                        : isBookmark
+                          ? "Open bookmark"
+                          : "Copy item"
+                    }
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => {
-                      if (isSnippet && hit.source_path) {
+                      if (isBookmark && hit.source_path) {
+                        void openBookmarkHit(hit.source_path);
+                      } else if (isSnippet && hit.source_path) {
                         void runCommand(`!${hit.source_path}`);
                       } else if (isPlugin && (hit.file_path || hit.source_path)) {
                         void openFileHit(hit);
@@ -1201,7 +1370,7 @@ export function App() {
                       />
                     </svg>
                     <span className="file-kind-tag">
-                      {isSnippet ? "SNIP" : isPlugin ? "PLUG" : "CLIP"}
+                      {isSnippet ? "SNIP" : isPlugin ? "PLUG" : isBookmark ? "BM" : "CLIP"}
                     </span>
                   </button>
                 ) : (
@@ -1227,6 +1396,8 @@ export function App() {
                     e.preventDefault();
                     if (isFile) {
                       void openFileHit(hit);
+                    } else if (isBookmark && hit.source_path) {
+                      void openBookmarkHit(hit.source_path);
                     } else if (isSnippet && hit.source_path) {
                       void runCommand(`!${hit.source_path}`);
                     } else if (isPlugin && (hit.file_path || hit.source_path)) {
@@ -1247,9 +1418,11 @@ export function App() {
                             ? "snippet"
                             : isPlugin
                               ? "plugin"
-                              : isClip
-                                ? "clip"
-                                : "screen"
+                              : isBookmark
+                                ? "bookmark"
+                                : isClip
+                                  ? "clip"
+                                  : "screen"
                       }`}
                     >
                       {isFile
@@ -1258,15 +1431,17 @@ export function App() {
                           ? "Snippet"
                           : isPlugin
                             ? "Plugin"
-                            : isClip
-                              ? "Clip"
-                              : "Screen"}
+                            : isBookmark
+                              ? "Bookmark"
+                              : isClip
+                                ? "Clip"
+                                : "Screen"}
                     </span>
                     <span className="memory-app">{hit.app_name}</span>
                     {isFile && hit.page_number && (
                       <span className="pdf-page-badge">Page {hit.page_number}</span>
                     )}
-                    {!isClip && !isSnippet && !isPlugin && (
+                    {!isClip && !isSnippet && !isPlugin && !isBookmark && (
                       <span className={`memory-source source-${hit.match_source || "text"}`}>
                         {hit.match_source === "hybrid"
                           ? "Hybrid"
@@ -1275,7 +1450,7 @@ export function App() {
                             : "Text"}
                       </span>
                     )}
-                    <span className="memory-title" title={hit.file_path ?? hit.window_title}>
+                    <span className="memory-title" title={hit.file_path ?? hit.source_path ?? hit.window_title}>
                       {hit.window_title}
                     </span>
                     <span className="memory-time">{formatRelativeTime(hit.captured_at)}</span>
@@ -1299,20 +1474,41 @@ export function App() {
                       type="button"
                       className="copy-button"
                       onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => void copyMemoryText(hit)}
+                      onClick={() => void sendToPhone("file", hit.file_path ?? hit.source_path ?? "")}
                     >
-                      Copy Excerpt
+                      Send to Phone
                     </button>
                   </div>
-                ) : isClip ? (
+                ) : isBookmark ? (
                   <button
                     type="button"
                     className="copy-button primary"
                     onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => void copyMemoryText(hit)}
+                    onClick={() => {
+                      if (hit.source_path) void openBookmarkHit(hit.source_path);
+                    }}
                   >
-                    Copy Back
+                    Open URL
                   </button>
+                ) : isClip ? (
+                  <div className="file-action-group">
+                    <button
+                      type="button"
+                      className="copy-button primary"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => void copyMemoryText(hit)}
+                    >
+                      Copy Back
+                    </button>
+                    <button
+                      type="button"
+                      className="copy-button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => void sendToPhone("text", hit.ocr_text)}
+                    >
+                      Send to Phone
+                    </button>
+                  </div>
                 ) : (
                   <button
                     type="button"

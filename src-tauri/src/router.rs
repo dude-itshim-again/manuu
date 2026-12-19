@@ -1,13 +1,15 @@
 use crate::backup::{self, BackupSummary, ConfigSyncSummary};
+use crate::bookmarks::{self, BookmarkCache};
 use crate::capture::{self, CaptureControl};
 use crate::clipboard;
 use crate::db::{
     self, AppAlias, DbState, IndexStats, MemorySearchHit, SearchScope, SnippetRecord,
-    WatchedFolderInfo, Workflow,
+    WatchedFolderInfo, Workflow, WorkspaceRecord,
 };
 use crate::diagnostics::{self, DiagnosticsReport, OptimizeResult};
 use crate::embeddings::TextEmbedderCache;
 use crate::indexer::IndexerControl;
+use crate::landrop::{self, DropPayload, LanDropSessionDto, LanDropState};
 use crate::launcher::{self, LaunchOutcome};
 use crate::models::ModelPaths;
 use crate::plugins::{self, DiscoveredPlugin, PluginExecResult, PluginRegistry};
@@ -18,13 +20,14 @@ use crate::sysctrl::{self, LastActiveWindow};
 use crate::throttle;
 use crate::utils_cmd::{self, UtilityResult};
 use crate::voice::{self, VoiceControl};
+use crate::workspaces::{self, RestoreWorkspaceSummary, SavedWindow};
 use chrono::{Duration, Local, TimeZone, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, State};
 
 static NEXT_ACTION_ID: AtomicU64 = AtomicU64::new(1);
@@ -121,7 +124,7 @@ pub fn normalize_query(raw: &str) -> String {
     }
 }
 
-/// Parses optional `file:`, `screen:`, `clip:`, or `snip:` prefix for scoped search.
+/// Parses optional `file:`, `screen:`, `clip:`, `snip:`, or `bm:` prefix for scoped search.
 pub fn parse_search_scope(raw: &str) -> (SearchScope, String) {
     let trimmed = raw.trim();
     let lower = trimmed.to_lowercase();
@@ -133,6 +136,8 @@ pub fn parse_search_scope(raw: &str) -> (SearchScope, String) {
         (SearchScope::ClipboardOnly, trimmed[5..].trim().to_string())
     } else if lower.starts_with("snip:") {
         (SearchScope::SnippetOnly, trimmed[5..].trim().to_string())
+    } else if lower.starts_with("bm:") {
+        (SearchScope::BookmarkOnly, trimmed[3..].trim().to_string())
     } else {
         (SearchScope::Unified, trimmed.to_string())
     }
@@ -220,6 +225,8 @@ fn suggest_builtin_actions(prefix: &str) -> Vec<SuggestionItem> {
         ("shutdown", "Shut Down Windows (Confirm)", "guarded"),
         ("ocr", "Region Screen OCR Snipper", "system"),
         ("snip screen", "Region Screen OCR Snipper", "system"),
+        ("drop", "Zero-App LAN Phone Drop (QR)", "system"),
+        ("ws save", "Save Window Workspace", "system"),
         ("dashboard", "Open Manuu Dashboard", "system"),
     ];
 
@@ -629,6 +636,7 @@ pub fn parse_ask_query(raw: &str) -> Option<String> {
 /// Complete 4-tier waterfall router + safety confirmation guardrail:
 /// Tier 0 Utilities -> Tier 4 Ask Memory -> Guarded commands -> Tier 1 Fast Actions -> Tier 2 Action + Memory -> Tier 3 Unified Search.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn execute_query(
     input: String,
     app: AppHandle,
@@ -637,6 +645,8 @@ pub fn execute_query(
     pending: State<'_, PendingActionsState>,
     last_active: State<'_, LastActiveWindow>,
     plugin_registry: State<'_, PluginRegistry>,
+    landrop_state: State<'_, LanDropState>,
+    bookmark_cache: State<'_, Arc<BookmarkCache>>,
 ) -> Result<ExecuteResult, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -713,6 +723,116 @@ pub fn execute_query(
                     memory_hits: Vec::new(),
                 });
             }
+        }
+    }
+
+    // Stage 12: Zero-App LAN Phone Drop (`drop`, `drop <file-query>`, `send`, `send <file-query>`).
+    let lower_cmd = trimmed.to_lowercase();
+    if lower_cmd == "drop"
+        || lower_cmd == "send"
+        || lower_cmd.starts_with("drop ")
+        || lower_cmd.starts_with("send ")
+    {
+        let arg = if lower_cmd.starts_with("drop ") || lower_cmd.starts_with("send ") {
+            trimmed[5..].trim()
+        } else {
+            ""
+        };
+        let payload = resolve_landrop_payload(arg, &db)?;
+        let session = landrop::start_landrop(payload, app.clone(), &landrop_state)?;
+        let json = serde_json::to_string(&session)
+            .map_err(|e| format!("Failed to serialize LAN drop session: {e}"))?;
+        return Ok(ExecuteResult {
+            status: "executed".to_string(),
+            matched: true,
+            action: "landrop".to_string(),
+            trigger: Some("drop".to_string()),
+            target: Some(json),
+            message: session.url,
+            action_id: None,
+            summary: None,
+            memory_hits: Vec::new(),
+        });
+    }
+
+    // Stage 12: Window Workspaces (`ws save <name>`, `ws <name>`, `restore <name>`).
+    if let Some(ws_name) = lower_cmd
+        .strip_prefix("ws save ")
+        .map(|_| trimmed[8..].trim())
+        .filter(|s| !s.is_empty())
+    {
+        let windows = workspaces::capture_current_workspace();
+        let layout_json = serde_json::to_string(&windows)
+            .map_err(|e| format!("Failed to serialize workspace layout: {e}"))?;
+        let conn = db
+            .0
+            .lock()
+            .map_err(|_| "Database lock poisoned".to_string())?;
+        let saved = db::upsert_workspace(&conn, ws_name, &layout_json)?;
+        return Ok(ExecuteResult {
+            status: "executed".to_string(),
+            matched: true,
+            action: "workspace_saved".to_string(),
+            trigger: Some(saved.name.clone()),
+            target: Some(windows.len().to_string()),
+            message: format!("Saved workspace '{}' ({} window(s))", saved.name, windows.len()),
+            action_id: None,
+            summary: None,
+            memory_hits: Vec::new(),
+        });
+    }
+
+    if let Some(ws_name) = lower_cmd
+        .strip_prefix("ws ")
+        .map(|_| trimmed[3..].trim())
+        .or_else(|| lower_cmd.strip_prefix("restore ").map(|_| trimmed[8..].trim()))
+        .filter(|s| !s.is_empty())
+    {
+        let found_ws = {
+            let conn = db
+                .0
+                .lock()
+                .map_err(|_| "Database lock poisoned".to_string())?;
+            db::find_workspace_by_name(&conn, ws_name)?
+        };
+        if let Some(ws) = found_ws {
+            let windows: Vec<SavedWindow> = serde_json::from_str(&ws.layout_json)
+                .map_err(|e| format!("Corrupted workspace layout JSON: {e}"))?;
+            let summary = workspaces::restore_workspace(&windows)?;
+            return Ok(ExecuteResult {
+                status: "executed".to_string(),
+                matched: true,
+                action: "workspace_restored".to_string(),
+                trigger: Some(ws.name.clone()),
+                target: None,
+                message: format!(
+                    "Restored '{}' ({}/{} windows, {} launched)",
+                    ws.name, summary.restored, summary.total, summary.launched
+                ),
+                action_id: None,
+                summary: None,
+                memory_hits: Vec::new(),
+            });
+        }
+    }
+
+    // Stage 12: Direct `bm: <query>` instant bookmark launch on Enter.
+    if lower_cmd.starts_with("bm:") {
+        let bm_q = trimmed[3..].trim();
+        let top_bm = bookmarks::match_bookmarks_in_memory(&bookmark_cache, bm_q, 1);
+        if let Some(bm) = top_bm.into_iter().next() {
+            launcher::open_path_or_url(&bm.url)?;
+            return Ok(ExecuteResult {
+                status: "executed".to_string(),
+                matched: true,
+                action: "bookmark".to_string(),
+                trigger: Some(bm.title),
+                target: Some(bm.url.clone()),
+                message: format!("Opened bookmark '{}'", bm.url),
+                action_id: None,
+                summary: None,
+                memory_hits: Vec::new(),
+            });
         }
     }
 
@@ -1130,6 +1250,7 @@ pub fn get_suggestions(
     prefix: String,
     db: State<'_, DbState>,
     plugin_registry: State<'_, PluginRegistry>,
+    bookmark_cache: State<'_, Arc<BookmarkCache>>,
 ) -> Result<Vec<SuggestionItem>, String> {
     let mut results = suggest_builtin_actions(&prefix);
 
@@ -1180,6 +1301,31 @@ pub fn get_suggestions(
                     use_count: al.use_count,
                 });
             }
+
+            if let Ok(ws_list) = db::list_workspaces(&conn) {
+                let ws_filter = lower
+                    .strip_prefix("ws ")
+                    .or_else(|| lower.strip_prefix("restore "))
+                    .unwrap_or(&lower);
+                for ws in ws_list {
+                    if lower.starts_with("ws") || ws.name.to_lowercase().starts_with(&lower) {
+                        if ws_filter.is_empty()
+                            || ws.name.to_lowercase().contains(ws_filter)
+                            || lower == "ws"
+                        {
+                            results.push(SuggestionItem {
+                                id: -2000 - ws.id,
+                                kind: "workspace".to_string(),
+                                trigger: format!("ws {}", ws.name),
+                                launch_type: "workspace".to_string(),
+                                target: ws.name.clone(),
+                                window_hint: "Restore window workspace".to_string(),
+                                use_count: 50,
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1199,6 +1345,26 @@ pub fn get_suggestions(
                 }
             }
         }
+
+        // Fast <1 ms bookmark suggestions from in-memory cache.
+        for (idx, bm) in bookmarks::match_bookmarks_in_memory(&bookmark_cache, trimmed, 2)
+            .into_iter()
+            .enumerate()
+        {
+            if bm.title.to_lowercase() == lower
+                || bm.title.to_lowercase().starts_with(&lower)
+            {
+                results.push(SuggestionItem {
+                    id: -3000 - idx as i64,
+                    kind: "bookmark".to_string(),
+                    trigger: format!("bm: {}", bm.title),
+                    launch_type: bm.browser.to_lowercase(),
+                    target: bm.url,
+                    window_hint: bm.title,
+                    use_count: 5,
+                });
+            }
+        }
     }
 
     results.truncate(7);
@@ -1213,9 +1379,45 @@ pub fn search_memory(
     limit: usize,
     db: State<'_, DbState>,
     text_cache: State<'_, TextEmbedderCache>,
+    bookmark_cache: State<'_, Arc<BookmarkCache>>,
 ) -> Result<Vec<MemorySearchHit>, String> {
     let (scope, clean_query) = parse_search_scope(&query);
     if scope == SearchScope::ClipboardOnly || scope == SearchScope::SnippetOnly {
+        let conn = db
+            .0
+            .lock()
+            .map_err(|_| "Database lock poisoned".to_string())?;
+        return db::search_unified_hybrid(&conn, &clean_query, None, limit, scope, None, None, false);
+    }
+
+    if scope == SearchScope::BookmarkOnly {
+        let fast_hits = bookmarks::match_bookmarks_in_memory(&bookmark_cache, &clean_query, limit);
+        if !fast_hits.is_empty() {
+            return Ok(fast_hits
+                .into_iter()
+                .enumerate()
+                .map(|(i, bm)| MemorySearchHit {
+                    id: i as i64 + 1,
+                    result_kind: "bookmark".to_string(),
+                    captured_at: String::new(),
+                    app_name: bm.browser,
+                    window_title: bm.title,
+                    source_path: Some(bm.url.clone()),
+                    image_path: String::new(),
+                    file_path: None,
+                    file_type: None,
+                    page_number: None,
+                    ocr_text: bm.url.clone(),
+                    snippet: if bm.folder_path.is_empty() {
+                        bm.url
+                    } else {
+                        format!("{} · {}", bm.folder_path, bm.url)
+                    },
+                    match_source: "bookmark".to_string(),
+                    score: 1.0,
+                })
+                .collect());
+        }
         let conn = db
             .0
             .lock()
@@ -1228,20 +1430,53 @@ pub fn search_memory(
     }
 
     let query_vec = text_cache.try_embed(&clean_query);
-    let conn = db
-        .0
-        .lock()
-        .map_err(|_| "Database lock poisoned".to_string())?;
-    db::search_unified_hybrid(
-        &conn,
-        &clean_query,
-        query_vec.as_deref(),
-        limit,
-        scope,
-        None,
-        None,
-        false,
-    )
+    let mut hits = {
+        let conn = db
+            .0
+            .lock()
+            .map_err(|_| "Database lock poisoned".to_string())?;
+        db::search_unified_hybrid(
+            &conn,
+            &clean_query,
+            query_vec.as_deref(),
+            limit,
+            scope,
+            None,
+            None,
+            false,
+        )?
+    };
+
+    if scope == SearchScope::Unified {
+        let bm_matches = bookmarks::match_bookmarks_in_memory(&bookmark_cache, &clean_query, 2);
+        for (i, bm) in bm_matches.into_iter().enumerate() {
+            if !hits.iter().any(|h| h.source_path.as_deref() == Some(bm.url.as_str())) {
+                hits.push(MemorySearchHit {
+                    id: 900_000 + i as i64,
+                    result_kind: "bookmark".to_string(),
+                    captured_at: String::new(),
+                    app_name: bm.browser,
+                    window_title: bm.title,
+                    source_path: Some(bm.url.clone()),
+                    image_path: String::new(),
+                    file_path: None,
+                    file_type: None,
+                    page_number: None,
+                    ocr_text: bm.url.clone(),
+                    snippet: if bm.folder_path.is_empty() {
+                        bm.url
+                    } else {
+                        format!("{} · {}", bm.folder_path, bm.url)
+                    },
+                    match_source: "bookmark".to_string(),
+                    score: 0.015,
+                });
+            }
+        }
+        hits.truncate(limit.clamp(1, 50));
+    }
+
+    Ok(hits)
 }
 
 /// Triggers a one-shot push-to-talk Windows Speech Recognition session from the UI mic button.
@@ -2251,6 +2486,178 @@ pub fn open_plugins_folder(app: AppHandle) -> Result<(), String> {
     let plugins_dir = data_dir.join("plugins");
     plugins::ensure_starter_plugin(&plugins_dir);
     launcher::open_path_or_url(&plugins_dir.to_string_lossy()).map(|_| ())
+}
+
+// =============================================================================
+// Stage 12: Zero-App LAN Phone Drop, Window Workspaces & Browser Bookmarks
+// =============================================================================
+
+fn build_file_drop_payload(path: &Path) -> Result<DropPayload, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("Cannot read file '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("'{}' is not a file.", path.display()));
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("shared_file")
+        .to_string();
+    Ok(DropPayload::File {
+        path: path.to_string_lossy().to_string(),
+        file_name,
+        size_bytes: meta.len(),
+    })
+}
+
+fn resolve_landrop_payload(arg: &str, db: &State<'_, DbState>) -> Result<DropPayload, String> {
+    let trimmed = arg.trim().trim_matches('"');
+    if !trimmed.is_empty() {
+        let direct = Path::new(trimmed);
+        if direct.is_file() {
+            return build_file_drop_payload(direct);
+        }
+
+        let conn = db
+            .0
+            .lock()
+            .map_err(|_| "Database lock poisoned".to_string())?;
+        let file_hits = db::search_unified_hybrid(
+            &conn,
+            trimmed,
+            None,
+            5,
+            SearchScope::FileOnly,
+            None,
+            None,
+            true,
+        )?;
+        for h in file_hits {
+            if let Some(fp) = h.file_path.as_deref() {
+                let p = Path::new(fp);
+                if p.is_file() {
+                    return build_file_drop_payload(p);
+                }
+            }
+        }
+        return Err(format!("No local file matched '{trimmed}' for LAN Drop."));
+    }
+
+    if let Some(clip) = clipboard::get_clipboard_text() {
+        let clean = clip.trim().to_string();
+        if !clean.is_empty() {
+            let possible_path = Path::new(clean.trim_matches('"'));
+            if possible_path.is_file() {
+                return build_file_drop_payload(possible_path);
+            }
+            return Ok(DropPayload::Text { text: clean });
+        }
+    }
+
+    Ok(DropPayload::InboxOnly)
+}
+
+#[tauri::command]
+pub fn start_landrop_share(
+    kind: String,
+    target: Option<String>,
+    app: AppHandle,
+    db: State<'_, DbState>,
+    landrop_state: State<'_, LanDropState>,
+) -> Result<LanDropSessionDto, String> {
+    let payload = match kind.trim().to_lowercase().as_str() {
+        "file" => {
+            let path_str = target.ok_or_else(|| "Missing file path".to_string())?;
+            build_file_drop_payload(Path::new(&path_str))?
+        }
+        "text" => {
+            let text = target
+                .filter(|t| !t.trim().is_empty())
+                .or_else(clipboard::get_clipboard_text)
+                .ok_or_else(|| "No text available to share".to_string())?;
+            DropPayload::Text { text }
+        }
+        _ => resolve_landrop_payload(target.as_deref().unwrap_or(""), &db)?,
+    };
+    landrop::start_landrop(payload, app, &landrop_state)
+}
+
+#[tauri::command]
+pub fn stop_landrop(landrop_state: State<'_, LanDropState>) -> bool {
+    landrop_state.stop()
+}
+
+#[tauri::command]
+pub fn list_workspaces(db: State<'_, DbState>) -> Result<Vec<WorkspaceRecord>, String> {
+    let conn = db
+        .0
+        .lock()
+        .map_err(|_| "Database lock poisoned".to_string())?;
+    db::list_workspaces(&conn)
+}
+
+#[tauri::command]
+pub fn save_workspace_now(name: String, db: State<'_, DbState>) -> Result<WorkspaceRecord, String> {
+    let windows = workspaces::capture_current_workspace();
+    let layout_json = serde_json::to_string(&windows)
+        .map_err(|e| format!("Failed to serialize workspace layout: {e}"))?;
+    let conn = db
+        .0
+        .lock()
+        .map_err(|_| "Database lock poisoned".to_string())?;
+    db::upsert_workspace(&conn, &name, &layout_json)
+}
+
+#[tauri::command]
+pub fn restore_workspace_by_id(
+    id: i64,
+    db: State<'_, DbState>,
+) -> Result<RestoreWorkspaceSummary, String> {
+    let ws = {
+        let conn = db
+            .0
+            .lock()
+            .map_err(|_| "Database lock poisoned".to_string())?;
+        db::list_workspaces(&conn)?
+            .into_iter()
+            .find(|w| w.id == id)
+            .ok_or_else(|| format!("Workspace {id} not found"))?
+    };
+    let windows: Vec<SavedWindow> = serde_json::from_str(&ws.layout_json)
+        .map_err(|e| format!("Invalid workspace JSON: {e}"))?;
+    workspaces::restore_workspace(&windows)
+}
+
+#[tauri::command]
+pub fn rename_workspace(
+    id: i64,
+    new_name: String,
+    db: State<'_, DbState>,
+) -> Result<(), String> {
+    let conn = db
+        .0
+        .lock()
+        .map_err(|_| "Database lock poisoned".to_string())?;
+    db::rename_workspace(&conn, id, &new_name)
+}
+
+#[tauri::command]
+pub fn delete_workspace(id: i64, db: State<'_, DbState>) -> Result<(), String> {
+    let conn = db
+        .0
+        .lock()
+        .map_err(|_| "Database lock poisoned".to_string())?;
+    db::delete_workspace(&conn, id)
+}
+
+#[tauri::command]
+pub fn open_bookmark_url(url: String) -> Result<(), String> {
+    launcher::open_path_or_url(&url).map(|_| ())
+}
+
+#[tauri::command]
+pub fn get_bookmark_count(bookmark_cache: State<'_, Arc<BookmarkCache>>) -> usize {
+    bookmark_cache.0.read().map(|g| g.len()).unwrap_or(0)
 }
 
 #[cfg(test)]

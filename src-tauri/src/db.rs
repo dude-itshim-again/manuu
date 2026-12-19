@@ -32,6 +32,7 @@ pub enum SearchScope {
     FileOnly,
     ClipboardOnly,
     SnippetOnly,
+    BookmarkOnly,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +86,23 @@ pub struct SnippetRecord {
     pub body: String,
     pub tags: String,
     pub use_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceRecord {
+    pub id: i64,
+    pub name: String,
+    pub layout_json: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BookmarkEntry {
+    pub id: i64,
+    pub browser: String,
+    pub folder_path: String,
+    pub title: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -335,6 +353,47 @@ pub fn init_db(db_path: &Path) -> Result<Connection, String> {
             plugin_id TEXT PRIMARY KEY,
             trusted   INTEGER NOT NULL DEFAULT 0
         );
+
+        CREATE TABLE IF NOT EXISTS workspaces (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            name        TEXT NOT NULL UNIQUE,
+            layout_json TEXT NOT NULL,
+            updated_at  TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS bookmarks (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            browser     TEXT NOT NULL,
+            folder_path TEXT NOT NULL,
+            title       TEXT NOT NULL,
+            url         TEXT NOT NULL
+        );
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS bookmarks_fts USING fts5(
+            browser,
+            folder_path,
+            title,
+            url,
+            content='bookmarks',
+            content_rowid='id'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS bookmarks_ai AFTER INSERT ON bookmarks BEGIN
+            INSERT INTO bookmarks_fts(rowid, browser, folder_path, title, url)
+            VALUES (new.id, new.browser, new.folder_path, new.title, new.url);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS bookmarks_ad AFTER DELETE ON bookmarks BEGIN
+            INSERT INTO bookmarks_fts(bookmarks_fts, rowid, browser, folder_path, title, url)
+            VALUES ('delete', old.id, old.browser, old.folder_path, old.title, old.url);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS bookmarks_au AFTER UPDATE ON bookmarks BEGIN
+            INSERT INTO bookmarks_fts(bookmarks_fts, rowid, browser, folder_path, title, url)
+            VALUES ('delete', old.id, old.browser, old.folder_path, old.title, old.url);
+            INSERT INTO bookmarks_fts(rowid, browser, folder_path, title, url)
+            VALUES (new.id, new.browser, new.folder_path, new.title, new.url);
+        END;
         ",
     )
     .map_err(|e| format!("Failed to initialize database schema: {e}"))?;
@@ -1933,6 +1992,229 @@ pub fn is_plugin_trusted(conn: &Connection, plugin_id: &str) -> bool {
     .unwrap_or(false)
 }
 
+// =============================================================================
+// Stage 12: Window Workspaces & Local Browser Bookmarks
+// =============================================================================
+
+pub fn list_workspaces(conn: &Connection) -> Result<Vec<WorkspaceRecord>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, layout_json, updated_at
+             FROM workspaces
+             ORDER BY updated_at DESC, name ASC",
+        )
+        .map_err(|e| format!("Failed to prepare workspaces query: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(WorkspaceRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                layout_json: row.get(2)?,
+                updated_at: row.get(3)?,
+            })
+        })
+        .map_err(|e| format!("Failed to query workspaces: {e}"))?;
+
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(|e| format!("Failed to read workspace row: {e}"))?);
+    }
+    Ok(out)
+}
+
+pub fn find_workspace_by_name(
+    conn: &Connection,
+    name: &str,
+) -> Result<Option<WorkspaceRecord>, String> {
+    let clean = name.trim();
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT id, name, layout_json, updated_at
+         FROM workspaces
+         WHERE LOWER(name) = LOWER(?1)
+         LIMIT 1",
+        params![clean],
+        |row| {
+            Ok(WorkspaceRecord {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                layout_json: row.get(2)?,
+                updated_at: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| format!("Failed to find workspace '{clean}': {e}"))
+}
+
+pub fn upsert_workspace(
+    conn: &Connection,
+    name: &str,
+    layout_json: &str,
+) -> Result<WorkspaceRecord, String> {
+    let clean = name.trim();
+    if clean.is_empty() {
+        return Err("Workspace name cannot be empty.".to_string());
+    }
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO workspaces (name, layout_json, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(name) DO UPDATE SET
+            layout_json = excluded.layout_json,
+            updated_at  = excluded.updated_at",
+        params![clean, layout_json, now],
+    )
+    .map_err(|e| format!("Failed to save workspace '{clean}': {e}"))?;
+
+    find_workspace_by_name(conn, clean)?
+        .ok_or_else(|| "Workspace was saved but could not be reloaded.".to_string())
+}
+
+pub fn rename_workspace(conn: &Connection, id: i64, new_name: &str) -> Result<(), String> {
+    let clean = new_name.trim();
+    if clean.is_empty() {
+        return Err("New workspace name cannot be empty.".to_string());
+    }
+    conn.execute(
+        "UPDATE workspaces SET name = ?1 WHERE id = ?2",
+        params![clean, id],
+    )
+    .map_err(|e| format!("Failed to rename workspace {id}: {e}"))?;
+    Ok(())
+}
+
+pub fn delete_workspace(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute("DELETE FROM workspaces WHERE id = ?1", params![id])
+        .map_err(|e| format!("Failed to delete workspace {id}: {e}"))?;
+    Ok(())
+}
+
+pub fn replace_bookmarks(conn: &Connection, entries: &[BookmarkEntry]) -> Result<usize, String> {
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("Failed to start bookmarks transaction: {e}"))?;
+    tx.execute("DELETE FROM bookmarks", [])
+        .map_err(|e| format!("Failed to clear bookmarks table: {e}"))?;
+
+    {
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO bookmarks (browser, folder_path, title, url)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .map_err(|e| format!("Failed to prepare bookmark insert: {e}"))?;
+        for b in entries {
+            stmt.execute(params![b.browser, b.folder_path, b.title, b.url])
+                .map_err(|e| format!("Failed to insert bookmark '{}': {e}", b.title))?;
+        }
+    }
+
+    tx.commit()
+        .map_err(|e| format!("Failed to commit bookmarks cache: {e}"))?;
+    Ok(entries.len())
+}
+
+pub fn search_bookmarks_fts(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<MemorySearchHit>, String> {
+    let clamped = limit.clamp(1, 50) as i64;
+    if query.trim().is_empty() {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, browser, folder_path, title, url
+                 FROM bookmarks
+                 ORDER BY id ASC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("Failed to prepare bookmarks list query: {e}"))?;
+        let rows = stmt
+            .query_map(params![clamped], |row| {
+                let browser: String = row.get(1)?;
+                let folder_path: String = row.get(2)?;
+                let title: String = row.get(3)?;
+                let url: String = row.get(4)?;
+                let snip = if folder_path.is_empty() {
+                    url.clone()
+                } else {
+                    format!("{folder_path} · {url}")
+                };
+                Ok(MemorySearchHit {
+                    id: row.get(0)?,
+                    result_kind: "bookmark".to_string(),
+                    captured_at: String::new(),
+                    app_name: browser,
+                    window_title: title,
+                    source_path: Some(url.clone()),
+                    image_path: String::new(),
+                    file_path: None,
+                    file_type: None,
+                    page_number: None,
+                    ocr_text: url,
+                    snippet: snip,
+                    match_source: "bookmark".to_string(),
+                    score: 1.0,
+                })
+            })
+            .map_err(|e| format!("Failed to query bookmarks: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("Failed to read bookmark row: {e}"))?);
+        }
+        return Ok(out);
+    }
+
+    let Some(fts_query) = build_fts_query(query) else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT
+                b.id,
+                b.browser,
+                b.folder_path,
+                b.title,
+                b.url,
+                snippet(bookmarks_fts, -1, char(0xE000), char(0xE001), '...', 18)
+             FROM bookmarks_fts
+             JOIN bookmarks b ON b.id = bookmarks_fts.rowid
+             WHERE bookmarks_fts MATCH ?1
+             ORDER BY bm25(bookmarks_fts) ASC, b.id ASC
+             LIMIT ?2",
+        )
+        .map_err(|e| format!("Failed to prepare bookmarks FTS5 query: {e}"))?;
+    let rows = stmt
+        .query_map(params![fts_query, clamped], |row| {
+            let url: String = row.get(4)?;
+            Ok(MemorySearchHit {
+                id: row.get(0)?,
+                result_kind: "bookmark".to_string(),
+                captured_at: String::new(),
+                app_name: row.get(1)?,
+                window_title: row.get(3)?,
+                source_path: Some(url.clone()),
+                image_path: String::new(),
+                file_path: None,
+                file_type: None,
+                page_number: None,
+                ocr_text: url,
+                snippet: row.get(5)?,
+                match_source: "bookmark".to_string(),
+                score: 1.0,
+            })
+        })
+        .map_err(|e| format!("Failed to execute bookmarks FTS5 query: {e}"))?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("Failed to read bookmark FTS hit: {e}"))?);
+    }
+    Ok(out)
+}
+
 pub fn list_recent_clipboard(conn: &Connection, limit: usize) -> Result<Vec<MemorySearchHit>, String> {
     let clamped = limit.clamp(1, 50) as i64;
     let mut stmt = conn
@@ -2397,6 +2679,9 @@ pub fn search_unified_hybrid(
     }
     if scope == SearchScope::SnippetOnly {
         return search_snippets_fts(conn, query, limit);
+    }
+    if scope == SearchScope::BookmarkOnly {
+        return search_bookmarks_fts(conn, query, limit);
     }
 
     const RRF_K: f64 = 60.0;

@@ -1,10 +1,12 @@
 pub mod backup;
+pub mod bookmarks;
 pub mod capture;
 pub mod clipboard;
 pub mod db;
 pub mod diagnostics;
 pub mod embeddings;
 pub mod indexer;
+pub mod landrop;
 pub mod launcher;
 pub mod logging;
 pub mod models;
@@ -18,21 +20,24 @@ pub mod sysctrl;
 pub mod throttle;
 pub mod utils_cmd;
 pub mod voice;
+pub mod workspaces;
 
+use bookmarks::BookmarkCache;
 use capture::CaptureControl;
 use db::DbState;
 use embeddings::TextEmbedderCache;
+use landrop::LanDropState;
 use models::ModelPaths;
 use plugins::PluginRegistry;
 use rag::RagControl;
 use router::PendingActionsState;
 use serde::Serialize;
 use snipper::SnipperState;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use sysctrl::LastActiveWindow;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use voice::VoiceControl;
 
@@ -342,7 +347,10 @@ fn setup_tray(app: &AppHandle, capture_control: CaptureControl) -> tauri::Result
                     let _ = tray.set_tooltip(Some(tooltip));
                 }
             }
-            "quit" => app.exit(0),
+            "quit" => {
+                app.state::<LanDropState>().stop();
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -480,12 +488,16 @@ pub fn run() {
 
             let initial_plugins = plugins::discover_plugins(&conn, &data_dir.join("plugins"));
 
+            let bookmark_cache = Arc::new(BookmarkCache::default());
+
             app.manage(DbState(Mutex::new(conn)));
             app.manage(PendingActionsState::default());
             app.manage(LastActiveWindow::default());
             app.manage(RagControl::new());
             app.manage(PluginRegistry(Mutex::new(initial_plugins)));
             app.manage(SnipperState::default());
+            app.manage(LanDropState::default());
+            app.manage(bookmark_cache.clone());
 
             // Low-priority startup self-healing: clean orphaned captures & stale temp files + warm OCR availability check.
             let reconcile_db_path = db_path.clone();
@@ -549,7 +561,8 @@ pub fn run() {
             );
             app.manage(indexer_control);
 
-            clipboard::spawn_clipboard_listener(db_path);
+            clipboard::spawn_clipboard_listener(db_path.clone());
+            bookmarks::spawn_bookmark_watcher(db_path, bookmark_cache);
 
             let hotkeys = register_initial_hotkeys(
                 app.handle(),
@@ -622,7 +635,21 @@ pub fn run() {
             snipper::get_snipper_frame,
             snipper::cancel_snipper,
             snipper::complete_snipper_ocr,
+            router::start_landrop_share,
+            router::stop_landrop,
+            router::list_workspaces,
+            router::save_workspace_now,
+            router::restore_workspace_by_id,
+            router::rename_workspace,
+            router::delete_workspace,
+            router::open_bookmark_url,
+            router::get_bookmark_count,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                app.state::<LanDropState>().stop();
+            }
+        });
 }
