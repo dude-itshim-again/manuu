@@ -2,15 +2,21 @@ use crate::backup::{self, BackupSummary, ConfigSyncSummary};
 use crate::capture::{self, CaptureControl};
 use crate::clipboard;
 use crate::db::{
-    self, AppAlias, DbState, IndexStats, MemorySearchHit, SearchScope, WatchedFolderInfo, Workflow,
+    self, AppAlias, DbState, IndexStats, MemorySearchHit, SearchScope, SnippetRecord,
+    WatchedFolderInfo, Workflow,
 };
 use crate::diagnostics::{self, DiagnosticsReport, OptimizeResult};
 use crate::embeddings::TextEmbedderCache;
 use crate::indexer::IndexerControl;
 use crate::launcher::{self, LaunchOutcome};
 use crate::models::ModelPaths;
+use crate::plugins::{self, DiscoveredPlugin, PluginExecResult, PluginRegistry};
+use crate::rag::{self, LlmHealthResult, LlmSettingsDto, RagControl};
+use crate::snippets;
+use crate::snipper;
 use crate::sysctrl::{self, LastActiveWindow};
 use crate::throttle;
+use crate::utils_cmd::{self, UtilityResult};
 use crate::voice::{self, VoiceControl};
 use chrono::{Duration, Local, TimeZone, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -54,6 +60,10 @@ pub enum PendingAction {
         trigger: String,
         steps: Vec<WorkflowStep>,
     },
+    RunPlugin {
+        plugin: DiscoveredPlugin,
+        query: String,
+    },
 }
 
 #[derive(Default)]
@@ -92,14 +102,14 @@ pub struct Tier2Preview {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Tier2Intent {
+pub struct Tier2Intent {
     pub clean_query: String,
     pub since_iso: Option<String>,
     pub until_iso: Option<String>,
 }
 
 /// Strips optional leading "open " or "launch " (case-insensitive) for Tier 1 matching.
-pub(crate) fn normalize_query(raw: &str) -> String {
+pub fn normalize_query(raw: &str) -> String {
     let trimmed = raw.trim();
     let lower = trimmed.to_lowercase();
     if lower.starts_with("open ") {
@@ -111,8 +121,8 @@ pub(crate) fn normalize_query(raw: &str) -> String {
     }
 }
 
-/// Parses optional `file:`, `screen:`, or `clip:` prefix for scoped memory search.
-pub(crate) fn parse_search_scope(raw: &str) -> (SearchScope, String) {
+/// Parses optional `file:`, `screen:`, `clip:`, or `snip:` prefix for scoped search.
+pub fn parse_search_scope(raw: &str) -> (SearchScope, String) {
     let trimmed = raw.trim();
     let lower = trimmed.to_lowercase();
     if lower.starts_with("file:") {
@@ -121,13 +131,15 @@ pub(crate) fn parse_search_scope(raw: &str) -> (SearchScope, String) {
         (SearchScope::ScreenOnly, trimmed[7..].trim().to_string())
     } else if lower.starts_with("clip:") {
         (SearchScope::ClipboardOnly, trimmed[5..].trim().to_string())
+    } else if lower.starts_with("snip:") {
+        (SearchScope::SnippetOnly, trimmed[5..].trim().to_string())
     } else {
         (SearchScope::Unified, trimmed.to_string())
     }
 }
 
 /// Parses built-in Tier 1 native system commands.
-pub(crate) fn parse_system_command(raw: &str) -> Option<(String, Option<i64>, String)> {
+pub fn parse_system_command(raw: &str) -> Option<(String, Option<i64>, String)> {
     let trimmed = raw.trim();
     let lower = trimmed.to_lowercase();
 
@@ -206,6 +218,8 @@ fn suggest_builtin_actions(prefix: &str) -> Vec<SuggestionItem> {
         ("sleep", "Sleep Computer (Confirm)", "guarded"),
         ("restart", "Restart Windows (Confirm)", "guarded"),
         ("shutdown", "Shut Down Windows (Confirm)", "guarded"),
+        ("ocr", "Region Screen OCR Snipper", "system"),
+        ("snip screen", "Region Screen OCR Snipper", "system"),
         ("dashboard", "Open Manuu Dashboard", "system"),
     ];
 
@@ -229,7 +243,7 @@ fn suggest_builtin_actions(prefix: &str) -> Vec<SuggestionItem> {
 
 /// Detects Tier 2 action-verb intents ("open", "reopen", "launch", "go to", "show")
 /// and extracts optional time hints ("today", "yesterday", "last hour").
-pub(crate) fn parse_tier2_intent(raw: &str) -> Option<Tier2Intent> {
+pub fn parse_tier2_intent(raw: &str) -> Option<Tier2Intent> {
     let trimmed = raw.trim();
     let lower = trimmed.to_lowercase();
 
@@ -356,7 +370,7 @@ fn format_source_display_label(target: &str, page_number: Option<i64>) -> String
     }
 }
 
-fn find_alias_by_trigger(conn: &Connection, trigger: &str) -> Result<Option<AppAlias>, String> {
+pub fn find_alias_by_trigger(conn: &Connection, trigger: &str) -> Result<Option<AppAlias>, String> {
     conn.query_row(
         "SELECT id, trigger, launch_type, target, window_hint, use_count
          FROM app_aliases
@@ -464,7 +478,7 @@ fn insert_alias(
     })
 }
 
-fn is_workflow_step_guarded(step: &WorkflowStep) -> bool {
+pub fn is_workflow_step_guarded(step: &WorkflowStep) -> bool {
     match step.step_type.as_str() {
         "shell" | "kill" => true,
         "sys" => sysctrl::is_guarded_sys_action(step.action.as_deref().unwrap_or("")),
@@ -545,7 +559,7 @@ fn queue_guarded_action(
     })
 }
 
-fn resolve_tier2_hit(
+pub fn resolve_tier2_hit(
     conn: &Connection,
     text_cache: &TextEmbedderCache,
     intent: &Tier2Intent,
@@ -594,8 +608,26 @@ fn resolve_tier2_hit(
     }))
 }
 
-/// Complete 3-tier waterfall router + safety confirmation guardrail:
-/// Guarded commands -> Tier 1 System Controls / Workflows / Aliases -> Tier 2 Action + Memory -> Tier 3 Unified Search.
+/// Detects Tier 4 local RAG question triggers (`? <question>` or `ask: <question>`).
+pub fn parse_ask_query(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_lowercase();
+    if let Some(rest) = trimmed.strip_prefix('?') {
+        let q = rest.trim();
+        if !q.is_empty() {
+            return Some(q.to_string());
+        }
+    } else if lower.starts_with("ask:") {
+        let q = trimmed[4..].trim();
+        if !q.is_empty() {
+            return Some(q.to_string());
+        }
+    }
+    None
+}
+
+/// Complete 4-tier waterfall router + safety confirmation guardrail:
+/// Tier 0 Utilities -> Tier 4 Ask Memory -> Guarded commands -> Tier 1 Fast Actions -> Tier 2 Action + Memory -> Tier 3 Unified Search.
 #[tauri::command]
 pub fn execute_query(
     input: String,
@@ -604,6 +636,7 @@ pub fn execute_query(
     text_cache: State<'_, TextEmbedderCache>,
     pending: State<'_, PendingActionsState>,
     last_active: State<'_, LastActiveWindow>,
+    plugin_registry: State<'_, PluginRegistry>,
 ) -> Result<ExecuteResult, String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -629,6 +662,85 @@ pub fn execute_query(
             trigger: Some("dashboard".to_string()),
             target: None,
             message: "Opened Manuu Dashboard".to_string(),
+            action_id: None,
+            summary: None,
+            memory_hits: Vec::new(),
+        });
+    }
+
+    if trimmed.eq_ignore_ascii_case("ocr")
+        || trimmed.eq_ignore_ascii_case("snip screen")
+        || trimmed.eq_ignore_ascii_case("snipper")
+    {
+        snipper::open_region_snipper(&app)?;
+        return Ok(ExecuteResult {
+            status: "executed".to_string(),
+            matched: true,
+            action: "snipper".to_string(),
+            trigger: Some("ocr".to_string()),
+            target: None,
+            message: "Opened Region OCR Snipper".to_string(),
+            action_id: None,
+            summary: None,
+            memory_hits: Vec::new(),
+        });
+    }
+
+    // Exact `!trigger` smart snippet expansion & optional auto-paste.
+    if let Some(snip_trig) = trimmed.strip_prefix('!') {
+        let trig_clean = snip_trig.trim();
+        if !trig_clean.is_empty() {
+            let conn = db
+                .0
+                .lock()
+                .map_err(|_| "Database lock poisoned".to_string())?;
+            if let Some(snippet) = db::find_snippet_by_trigger(&conn, trig_clean)? {
+                let (expanded, auto_pasted) =
+                    snippets::execute_snippet(&conn, &snippet, last_active.get())?;
+                return Ok(ExecuteResult {
+                    status: "executed".to_string(),
+                    matched: true,
+                    action: "snippet".to_string(),
+                    trigger: Some(format!("!{}", snippet.trigger)),
+                    target: Some(expanded),
+                    message: if auto_pasted {
+                        format!("Pasted snippet '!{}'", snippet.trigger)
+                    } else {
+                        format!("Copied snippet '!{}'", snippet.trigger)
+                    },
+                    action_id: None,
+                    summary: None,
+                    memory_hits: Vec::new(),
+                });
+            }
+        }
+    }
+
+    // Tier 0: Instant inline utilities (< 1 ms, zero DB/FTS/ONNX overhead).
+    if let Some(util) = utils_cmd::evaluate_inline_utility(trimmed) {
+        clipboard::set_clipboard_text(&util.answer)?;
+        return Ok(ExecuteResult {
+            status: "executed".to_string(),
+            matched: true,
+            action: "utility".to_string(),
+            trigger: Some(util.kind_label),
+            target: Some(util.answer.clone()),
+            message: format!("Copied '{}'", util.answer),
+            action_id: None,
+            summary: None,
+            memory_hits: Vec::new(),
+        });
+    }
+
+    // Tier 4: `? <question>` or `ask: <question>` local RAG Q&A trigger.
+    if let Some(question) = parse_ask_query(trimmed) {
+        return Ok(ExecuteResult {
+            status: "ask_memory".to_string(),
+            matched: true,
+            action: "ask_memory".to_string(),
+            trigger: Some("ask".to_string()),
+            target: Some(question),
+            message: "Asking local memory...".to_string(),
             action_id: None,
             summary: None,
             memory_hits: Vec::new(),
@@ -794,6 +906,37 @@ pub fn execute_query(
         });
     }
 
+    // Plugin trigger dispatch (defaults to Guarded until trusted = true in Dashboard).
+    let matched_plugin = {
+        let guard = plugin_registry
+            .0
+            .lock()
+            .map_err(|_| "Plugin registry lock poisoned".to_string())?;
+        plugins::match_plugin_query(&guard, trimmed)
+            .map(|(p, arg)| (p.clone(), arg))
+    };
+    if let Some((mut plugin, query_arg)) = matched_plugin {
+        if let Ok(conn) = db.0.lock() {
+            plugin.trusted = db::is_plugin_trusted(&conn, &plugin.id);
+        }
+        if !plugin.trusted {
+            let summary = if query_arg.is_empty() {
+                format!("plugin '{}' ({})", plugin.name, plugin.trigger)
+            } else {
+                format!("plugin '{}' ({} {})", plugin.name, plugin.trigger, query_arg)
+            };
+            return queue_guarded_action(
+                &pending,
+                PendingAction::RunPlugin {
+                    plugin,
+                    query: query_arg,
+                },
+                summary,
+            );
+        }
+        return run_plugin_to_execute_result(&plugin, &query_arg);
+    }
+
     // Tier 2: Action + Memory Bridge (`open/reopen/launch/go to/show <descriptive phrase>`).
     if let Some(intent) = parse_tier2_intent(trimmed) {
         let resolved = {
@@ -827,7 +970,7 @@ pub fn execute_query(
 
     // Tier 3: Unified RRF Hybrid Memory Search (Screens + Local Files + Clipboard).
     let (scope, clean_query) = parse_search_scope(trimmed);
-    let hits = if scope == SearchScope::ClipboardOnly {
+    let hits = if scope == SearchScope::ClipboardOnly || scope == SearchScope::SnippetOnly {
         let conn = db
             .0
             .lock()
@@ -918,6 +1061,9 @@ pub fn confirm_action(
             });
             format!("Started workflow '{trigger}'")
         }
+        PendingAction::RunPlugin { plugin, query } => {
+            return run_plugin_to_execute_result(&plugin, &query);
+        }
     };
 
     Ok(ExecuteResult {
@@ -980,36 +1126,79 @@ pub fn copy_clipboard_item(text: String) -> Result<(), String> {
 
 /// Returns matching built-in system actions, workflows, and app aliases for instant autocomplete.
 #[tauri::command]
-pub fn get_suggestions(prefix: String, db: State<'_, DbState>) -> Result<Vec<SuggestionItem>, String> {
+pub fn get_suggestions(
+    prefix: String,
+    db: State<'_, DbState>,
+    plugin_registry: State<'_, PluginRegistry>,
+) -> Result<Vec<SuggestionItem>, String> {
     let mut results = suggest_builtin_actions(&prefix);
 
-    let conn = db
-        .0
-        .lock()
-        .map_err(|_| "Database lock poisoned".to_string())?;
+    let trimmed = prefix.trim();
+    let lower = trimmed.to_lowercase();
 
-    for wf in db::query_workflow_suggestions(&conn, &prefix)? {
-        results.push(SuggestionItem {
-            id: wf.id,
-            kind: "workflow".to_string(),
-            trigger: wf.trigger,
-            launch_type: "workflow".to_string(),
-            target: wf.steps_json,
-            window_hint: wf.description,
-            use_count: wf.use_count,
-        });
+    {
+        let conn = db
+            .0
+            .lock()
+            .map_err(|_| "Database lock poisoned".to_string())?;
+
+        if trimmed.starts_with('!') || !trimmed.is_empty() {
+            for sn in db::query_snippet_suggestions(&conn, trimmed)? {
+                results.push(SuggestionItem {
+                    id: sn.id,
+                    kind: "snippet".to_string(),
+                    trigger: format!("!{}", sn.trigger),
+                    launch_type: "snippet".to_string(),
+                    target: sn.body,
+                    window_hint: sn.title,
+                    use_count: sn.use_count,
+                });
+            }
+        }
+
+        if !trimmed.starts_with('!') {
+            for wf in db::query_workflow_suggestions(&conn, &prefix)? {
+                results.push(SuggestionItem {
+                    id: wf.id,
+                    kind: "workflow".to_string(),
+                    trigger: wf.trigger,
+                    launch_type: "workflow".to_string(),
+                    target: wf.steps_json,
+                    window_hint: wf.description,
+                    use_count: wf.use_count,
+                });
+            }
+
+            for al in query_alias_suggestions(&conn, &prefix)? {
+                results.push(SuggestionItem {
+                    id: al.id,
+                    kind: "alias".to_string(),
+                    trigger: al.trigger,
+                    launch_type: al.launch_type,
+                    target: al.target,
+                    window_hint: al.window_hint,
+                    use_count: al.use_count,
+                });
+            }
+        }
     }
 
-    for al in query_alias_suggestions(&conn, &prefix)? {
-        results.push(SuggestionItem {
-            id: al.id,
-            kind: "alias".to_string(),
-            trigger: al.trigger,
-            launch_type: al.launch_type,
-            target: al.target,
-            window_hint: al.window_hint,
-            use_count: al.use_count,
-        });
+    if !trimmed.is_empty() && !trimmed.starts_with('!') {
+        if let Ok(plugins) = plugin_registry.0.lock() {
+            for (idx, p) in plugins.iter().enumerate() {
+                if p.trigger.starts_with(&lower) || lower.starts_with(&format!("{} ", p.trigger)) {
+                    results.push(SuggestionItem {
+                        id: -1000 - idx as i64,
+                        kind: "plugin".to_string(),
+                        trigger: p.trigger.clone(),
+                        launch_type: if p.trusted { "plugin" } else { "guarded" }.to_string(),
+                        target: p.command.clone(),
+                        window_hint: p.name.clone(),
+                        use_count: 10,
+                    });
+                }
+            }
+        }
     }
 
     results.truncate(7);
@@ -1026,7 +1215,7 @@ pub fn search_memory(
     text_cache: State<'_, TextEmbedderCache>,
 ) -> Result<Vec<MemorySearchHit>, String> {
     let (scope, clean_query) = parse_search_scope(&query);
-    if scope == SearchScope::ClipboardOnly {
+    if scope == SearchScope::ClipboardOnly || scope == SearchScope::SnippetOnly {
         let conn = db
             .0
             .lock()
@@ -1286,6 +1475,11 @@ pub fn wipe_all_memory(db: State<'_, DbState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn evaluate_utility(input: String) -> Option<UtilityResult> {
+    utils_cmd::evaluate_inline_utility(&input)
+}
+
+#[tauri::command]
 pub fn get_index_stats(db: State<'_, DbState>, app: AppHandle) -> Result<IndexStats, String> {
     let models_ready = app
         .path()
@@ -1457,6 +1651,606 @@ pub fn restore_encrypted_backup(
     };
     indexer.reload_watches();
     Ok(Some(summary))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SetupStatus {
+    pub browser_detected: bool,
+    pub browser_name: Option<String>,
+    pub ocr_available: bool,
+    pub models_ready: bool,
+    pub has_watched_folder: bool,
+    pub hotkeys_ok: bool,
+    pub hotkey_launcher: String,
+    pub hotkey_voice: String,
+    pub hotkey_snipper: String,
+    pub hotkey_error: Option<String>,
+    pub all_complete: bool,
+}
+
+#[tauri::command]
+pub fn get_hotkey_settings(
+    registry: State<'_, crate::HotkeyRegistry>,
+) -> Result<crate::HotkeyStateDto, String> {
+    let guard = registry
+        .0
+        .lock()
+        .map_err(|_| "Hotkey registry lock poisoned".to_string())?;
+    Ok(crate::HotkeyStateDto::from(&*guard))
+}
+
+#[tauri::command]
+pub fn update_hotkey(
+    kind: String,
+    shortcut: String,
+    app: AppHandle,
+    db: State<'_, DbState>,
+    voice: State<'_, VoiceControl>,
+    registry: State<'_, crate::HotkeyRegistry>,
+) -> Result<crate::HotkeyStateDto, String> {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HkKind {
+        Launcher,
+        Voice,
+        Snipper,
+    }
+
+    let target_kind = match kind.trim().to_lowercase().as_str() {
+        "launcher" => HkKind::Launcher,
+        "voice" => HkKind::Voice,
+        "snipper" => HkKind::Snipper,
+        other => return Err(format!("Unknown hotkey kind '{other}'")),
+    };
+
+    let (new_sc, canonical) = crate::parse_hotkey_string(&shortcut)?;
+
+    let mut guard = registry
+        .0
+        .lock()
+        .map_err(|_| "Hotkey registry lock poisoned".to_string())?;
+
+    let conflict_with_other = match target_kind {
+        HkKind::Launcher => {
+            guard.voice_shortcut == Some(new_sc) || guard.snipper_shortcut == Some(new_sc)
+        }
+        HkKind::Voice => {
+            guard.launcher_shortcut == Some(new_sc) || guard.snipper_shortcut == Some(new_sc)
+        }
+        HkKind::Snipper => {
+            guard.launcher_shortcut == Some(new_sc) || guard.voice_shortcut == Some(new_sc)
+        }
+    };
+    if conflict_with_other {
+        return Err(format!(
+            "Shortcut '{canonical}' is already used by another Manuu trigger."
+        ));
+    }
+
+    let (old_sc, old_str) = match target_kind {
+        HkKind::Launcher => (guard.launcher_shortcut, guard.launcher_str.clone()),
+        HkKind::Voice => (guard.voice_shortcut, guard.voice_str.clone()),
+        HkKind::Snipper => (guard.snipper_shortcut, guard.snipper_str.clone()),
+    };
+
+    if old_sc == Some(new_sc) {
+        match target_kind {
+            HkKind::Launcher => {
+                guard.launcher_str = canonical;
+                guard.launcher_error = None;
+            }
+            HkKind::Voice => {
+                guard.voice_str = canonical;
+                guard.voice_error = None;
+            }
+            HkKind::Snipper => {
+                guard.snipper_str = canonical;
+                guard.snipper_error = None;
+            }
+        }
+        return Ok(crate::HotkeyStateDto::from(&*guard));
+    }
+
+    if let Some(prev) = old_sc {
+        let _ = app.global_shortcut().unregister(prev);
+    }
+
+    let reg_result = match target_kind {
+        HkKind::Launcher => crate::register_launcher_shortcut(&app, new_sc),
+        HkKind::Voice => crate::register_voice_shortcut(&app, new_sc, voice.inner().clone()),
+        HkKind::Snipper => crate::register_snipper_shortcut(&app, new_sc),
+    };
+
+    match reg_result {
+        Ok(()) => {
+            let setting_key = match target_kind {
+                HkKind::Launcher => "hotkey_launcher",
+                HkKind::Voice => "hotkey_voice",
+                HkKind::Snipper => "hotkey_snipper",
+            };
+            if let Ok(conn) = db.0.lock() {
+                db::set_setting(&conn, setting_key, &canonical)?;
+            }
+            match target_kind {
+                HkKind::Launcher => {
+                    guard.launcher_shortcut = Some(new_sc);
+                    guard.launcher_str = canonical.clone();
+                    guard.launcher_error = None;
+                }
+                HkKind::Voice => {
+                    guard.voice_shortcut = Some(new_sc);
+                    guard.voice_str = canonical.clone();
+                    guard.voice_error = None;
+                }
+                HkKind::Snipper => {
+                    guard.snipper_shortcut = Some(new_sc);
+                    guard.snipper_str = canonical.clone();
+                    guard.snipper_error = None;
+                }
+            }
+            tracing::info!("Updated {setting_key} to '{canonical}'");
+            Ok(crate::HotkeyStateDto::from(&*guard))
+        }
+        Err(err) => {
+            if let Some(prev) = old_sc {
+                let rollback_ok = match target_kind {
+                    HkKind::Launcher => crate::register_launcher_shortcut(&app, prev).is_ok(),
+                    HkKind::Voice => {
+                        crate::register_voice_shortcut(&app, prev, voice.inner().clone()).is_ok()
+                    }
+                    HkKind::Snipper => crate::register_snipper_shortcut(&app, prev).is_ok(),
+                };
+                if !rollback_ok {
+                    match target_kind {
+                        HkKind::Launcher => guard.launcher_shortcut = None,
+                        HkKind::Voice => guard.voice_shortcut = None,
+                        HkKind::Snipper => guard.snipper_shortcut = None,
+                    }
+                }
+            }
+            Err(format!(
+                "Could not register '{canonical}' (may be used by another app): {err}. Kept '{old_str}'."
+            ))
+        }
+    }
+}
+
+#[tauri::command]
+pub fn get_recent_logs(app: AppHandle, lines: Option<usize>) -> Result<Vec<String>, String> {
+    let data_dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("Failed to resolve local data directory: {e}"))?;
+    crate::logging::get_recent_logs(&data_dir, lines.unwrap_or(100))
+}
+
+#[tauri::command]
+pub fn get_setup_status(
+    app: AppHandle,
+    db: State<'_, DbState>,
+    registry: State<'_, crate::HotkeyRegistry>,
+) -> Result<SetupStatus, String> {
+    let browser_path = launcher::detect_chromium_browser();
+    let browser_detected = browser_path.is_some();
+    let browser_name = browser_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(ToString::to_string);
+
+    let ocr_available = crate::check_ocr_available_cached();
+
+    let models_ready = app
+        .path()
+        .app_local_data_dir()
+        .map(|d| ModelPaths::from_data_dir(&d).is_ready())
+        .unwrap_or(false);
+
+    let has_watched_folder = {
+        let conn = db
+            .0
+            .lock()
+            .map_err(|_| "Database lock poisoned".to_string())?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM watched_folders", [], |r| r.get(0))
+            .unwrap_or(0);
+        count > 0
+    };
+
+    let hk = registry
+        .0
+        .lock()
+        .map_err(|_| "Hotkey registry lock poisoned".to_string())?;
+    let hotkeys_ok = hk.launcher_shortcut.is_some()
+        && hk.voice_shortcut.is_some()
+        && hk.snipper_shortcut.is_some()
+        && hk.launcher_error.is_none()
+        && hk.voice_error.is_none()
+        && hk.snipper_error.is_none();
+    let hotkey_error = hk
+        .launcher_error
+        .clone()
+        .or_else(|| hk.voice_error.clone())
+        .or_else(|| hk.snipper_error.clone());
+
+    let all_complete =
+        browser_detected && ocr_available && models_ready && has_watched_folder && hotkeys_ok;
+
+    Ok(SetupStatus {
+        browser_detected,
+        browser_name,
+        ocr_available,
+        models_ready,
+        has_watched_folder,
+        hotkeys_ok,
+        hotkey_launcher: hk.launcher_str.clone(),
+        hotkey_voice: hk.voice_str.clone(),
+        hotkey_snipper: hk.snipper_str.clone(),
+        hotkey_error,
+        all_complete,
+    })
+}
+
+// =============================================================================
+// Stage 10: Local-First RAG Q&A & Daily Recaps (Localhost-Only)
+// =============================================================================
+
+#[tauri::command]
+pub fn get_llm_settings(db: State<'_, DbState>) -> Result<LlmSettingsDto, String> {
+    let conn = db
+        .0
+        .lock()
+        .map_err(|_| "Database lock poisoned".to_string())?;
+    Ok(rag::load_llm_settings(&conn))
+}
+
+#[tauri::command]
+pub fn save_llm_settings(
+    base_url: String,
+    model: String,
+    max_sources: usize,
+    db: State<'_, DbState>,
+) -> Result<LlmSettingsDto, String> {
+    let validated = rag::validate_localhost_url(&base_url)?;
+    let clean_url = validated.as_str().trim_end_matches('/').to_string();
+    let clean_model = if model.trim().is_empty() {
+        rag::DEFAULT_LLM_MODEL.to_string()
+    } else {
+        model.trim().to_string()
+    };
+    let clamped_sources = max_sources.clamp(1, 12);
+
+    let conn = db
+        .0
+        .lock()
+        .map_err(|_| "Database lock poisoned".to_string())?;
+    db::set_setting(&conn, "llm_base_url", &clean_url)?;
+    db::set_setting(&conn, "llm_model", &clean_model)?;
+    db::set_setting(&conn, "rag_max_sources", &clamped_sources.to_string())?;
+
+    Ok(LlmSettingsDto {
+        base_url: clean_url,
+        model: clean_model,
+        max_sources: clamped_sources,
+    })
+}
+
+#[tauri::command]
+pub async fn check_local_llm(
+    base_url: Option<String>,
+    db: State<'_, DbState>,
+) -> Result<LlmHealthResult, String> {
+    let url = match base_url {
+        Some(u) if !u.trim().is_empty() => u,
+        _ => {
+            let conn = db
+                .0
+                .lock()
+                .map_err(|_| "Database lock poisoned".to_string())?;
+            rag::load_llm_settings(&conn).base_url
+        }
+    };
+    rag::check_local_llm(&url).await
+}
+
+#[tauri::command]
+pub fn ask_memory(
+    question: String,
+    app: AppHandle,
+    db: State<'_, DbState>,
+    text_cache: State<'_, TextEmbedderCache>,
+    rag_ctrl: State<'_, RagControl>,
+) -> Result<u64, String> {
+    let trimmed = question.trim();
+    if trimmed.is_empty() {
+        return Err("Question cannot be empty.".to_string());
+    }
+
+    let settings = {
+        let conn = db
+            .0
+            .lock()
+            .map_err(|_| "Database lock poisoned".to_string())?;
+        rag::load_llm_settings(&conn)
+    };
+
+    rag::validate_localhost_url(&settings.base_url)?;
+
+    let query_vec = text_cache.try_embed(trimmed);
+    let hits = {
+        let conn = db
+            .0
+            .lock()
+            .map_err(|_| "Database lock poisoned".to_string())?;
+        db::search_unified_hybrid(
+            &conn,
+            trimmed,
+            query_vec.as_deref(),
+            settings.max_sources,
+            SearchScope::Unified,
+            None,
+            None,
+            false,
+        )?
+    };
+
+    rag::spawn_ask_memory(
+        trimmed.to_string(),
+        hits,
+        settings,
+        app,
+        rag_ctrl.inner().clone(),
+    )
+}
+
+#[tauri::command]
+pub fn cancel_ask(rag_ctrl: State<'_, RagControl>) {
+    rag_ctrl.cancel();
+}
+
+#[tauri::command]
+pub fn generate_recap(
+    range: String,
+    app: AppHandle,
+    db: State<'_, DbState>,
+    rag_ctrl: State<'_, RagControl>,
+) -> Result<u64, String> {
+    let (start_ts, end_ts, range_label) = rag::compute_recap_window(&range);
+    let (settings, activity) = {
+        let conn = db
+            .0
+            .lock()
+            .map_err(|_| "Database lock poisoned".to_string())?;
+        let s = rag::load_llm_settings(&conn);
+        let a = db::get_activity_window(&conn, &start_ts, &end_ts)?;
+        (s, a)
+    };
+
+    rag::spawn_generate_recap(range_label, activity, settings, app, rag_ctrl.inner().clone())
+}
+
+#[tauri::command]
+pub fn save_markdown_file(content: String, default_name: Option<String>) -> Result<Option<String>, String> {
+    let fname = default_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "manuu-recap.md".to_string());
+    let Some(path) = launcher::pick_save_file_dialog(&fname, "Markdown Document", "*.md") else {
+        return Ok(None);
+    };
+    std::fs::write(&path, content)
+        .map_err(|e| format!("Failed to write Markdown file '{path}': {e}"))?;
+    Ok(Some(path))
+}
+
+// =============================================================================
+// Stage 11: Smart Snippets & Extensible Local Plugins
+// =============================================================================
+
+fn run_plugin_to_execute_result(
+    plugin: &DiscoveredPlugin,
+    query_arg: &str,
+) -> Result<ExecuteResult, String> {
+    match plugins::execute_plugin(plugin, query_arg)? {
+        PluginExecResult::Text(text) => {
+            if !text.is_empty() {
+                let _ = clipboard::set_clipboard_text(&text);
+            }
+            Ok(ExecuteResult {
+                status: "executed".to_string(),
+                matched: true,
+                action: "plugin_text".to_string(),
+                trigger: Some(plugin.name.clone()),
+                target: Some(text.clone()),
+                message: if text.is_empty() {
+                    format!("Ran plugin '{}' (empty output)", plugin.name)
+                } else {
+                    text
+                },
+                action_id: None,
+                summary: None,
+                memory_hits: Vec::new(),
+            })
+        }
+        PluginExecResult::Items(items) => {
+            let hits: Vec<MemorySearchHit> = items
+                .into_iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    let copy_val = item.copy_text.unwrap_or_else(|| item.title.clone());
+                    MemorySearchHit {
+                        id: i as i64 + 1,
+                        result_kind: "plugin".to_string(),
+                        captured_at: String::new(),
+                        app_name: plugin.name.clone(),
+                        window_title: item.title,
+                        source_path: item.open_target.clone(),
+                        image_path: String::new(),
+                        file_path: item.open_target,
+                        file_type: None,
+                        page_number: None,
+                        ocr_text: copy_val,
+                        snippet: item.subtitle,
+                        match_source: "plugin".to_string(),
+                        score: 1.0,
+                    }
+                })
+                .collect();
+
+            let count = hits.len();
+            Ok(ExecuteResult {
+                status: "memory_results".to_string(),
+                matched: true,
+                action: "plugin_items".to_string(),
+                trigger: Some(plugin.trigger.clone()),
+                target: None,
+                message: format!("Plugin '{}' returned {count} item(s)", plugin.name),
+                action_id: None,
+                summary: None,
+                memory_hits: hits,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+pub fn list_snippets(db: State<'_, DbState>) -> Result<Vec<SnippetRecord>, String> {
+    let conn = db
+        .0
+        .lock()
+        .map_err(|_| "Database lock poisoned".to_string())?;
+    db::list_snippets(&conn)
+}
+
+#[tauri::command]
+pub fn save_snippet(
+    id: Option<i64>,
+    trigger: String,
+    title: String,
+    body: String,
+    tags: String,
+    db: State<'_, DbState>,
+) -> Result<SnippetRecord, String> {
+    let conn = db
+        .0
+        .lock()
+        .map_err(|_| "Database lock poisoned".to_string())?;
+    db::upsert_snippet(&conn, id, &trigger, &title, &body, &tags)
+}
+
+#[tauri::command]
+pub fn delete_snippet(id: i64, db: State<'_, DbState>) -> Result<(), String> {
+    let conn = db
+        .0
+        .lock()
+        .map_err(|_| "Database lock poisoned".to_string())?;
+    db::delete_snippet(&conn, id)
+}
+
+#[tauri::command]
+pub fn get_auto_paste_snippets(db: State<'_, DbState>) -> Result<bool, String> {
+    let conn = db
+        .0
+        .lock()
+        .map_err(|_| "Database lock poisoned".to_string())?;
+    Ok(db::is_auto_paste_snippets_enabled(&conn))
+}
+
+#[tauri::command]
+pub fn set_auto_paste_snippets(enabled: bool, db: State<'_, DbState>) -> Result<(), String> {
+    let conn = db
+        .0
+        .lock()
+        .map_err(|_| "Database lock poisoned".to_string())?;
+    db::set_setting(
+        &conn,
+        "auto_paste_snippets",
+        if enabled { "true" } else { "false" },
+    )
+}
+
+#[tauri::command]
+pub fn list_plugins(
+    db: State<'_, DbState>,
+    registry: State<'_, PluginRegistry>,
+) -> Result<Vec<DiscoveredPlugin>, String> {
+    let trust_map = {
+        let conn = db
+            .0
+            .lock()
+            .map_err(|_| "Database lock poisoned".to_string())?;
+        db::list_plugin_trust(&conn)?
+    };
+    let mut guard = registry
+        .0
+        .lock()
+        .map_err(|_| "Plugin registry lock poisoned".to_string())?;
+    for p in guard.iter_mut() {
+        p.trusted = *trust_map.get(&p.id).unwrap_or(&false);
+    }
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+pub fn reload_plugins(
+    app: AppHandle,
+    db: State<'_, DbState>,
+    registry: State<'_, PluginRegistry>,
+) -> Result<Vec<DiscoveredPlugin>, String> {
+    let data_dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("Failed to resolve local data directory: {e}"))?;
+    let plugins_dir = data_dir.join("plugins");
+
+    let discovered = {
+        let conn = db
+            .0
+            .lock()
+            .map_err(|_| "Database lock poisoned".to_string())?;
+        plugins::discover_plugins(&conn, &plugins_dir)
+    };
+    let mut guard = registry
+        .0
+        .lock()
+        .map_err(|_| "Plugin registry lock poisoned".to_string())?;
+    *guard = discovered.clone();
+    Ok(discovered)
+}
+
+#[tauri::command]
+pub fn set_plugin_trusted(
+    plugin_id: String,
+    trusted: bool,
+    db: State<'_, DbState>,
+    registry: State<'_, PluginRegistry>,
+) -> Result<(), String> {
+    {
+        let conn = db
+            .0
+            .lock()
+            .map_err(|_| "Database lock poisoned".to_string())?;
+        db::set_plugin_trust(&conn, &plugin_id, trusted)?;
+    }
+    if let Ok(mut guard) = registry.0.lock() {
+        for p in guard.iter_mut() {
+            if p.id == plugin_id {
+                p.trusted = trusted;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn open_plugins_folder(app: AppHandle) -> Result<(), String> {
+    let data_dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("Failed to resolve local data directory: {e}"))?;
+    let plugins_dir = data_dir.join("plugins");
+    plugins::ensure_starter_plugin(&plugins_dir);
+    launcher::open_path_or_url(&plugins_dir.to_string_lossy()).map(|_| ())
 }
 
 #[cfg(test)]

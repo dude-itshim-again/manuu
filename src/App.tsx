@@ -37,6 +37,38 @@ interface Tier2Preview {
   is_source_path: boolean;
 }
 
+interface UtilityResult {
+  kind_label: string;
+  expression: string;
+  answer: string;
+  detail: string;
+}
+
+interface RagSourceItem {
+  index: number;
+  kind: "Screen" | "PDF" | "File" | "Clip" | string;
+  title: string;
+  capture_id: number | null;
+  image_path: string | null;
+  source_path: string | null;
+  file_path: string | null;
+  page_number: number | null;
+  timestamp: string;
+  app_name: string;
+  excerpt: string;
+}
+
+interface RagState {
+  active: boolean;
+  requestId: number;
+  question: string;
+  streaming: boolean;
+  answer: string;
+  sources: RagSourceItem[];
+  offlineNotice: string | null;
+  error: string | null;
+}
+
 interface PendingConfirmation {
   actionId: string;
   summary: string;
@@ -57,10 +89,12 @@ interface ExecuteResult {
 const BASE_WIDTH = 640;
 const BASE_HEIGHT = 72;
 const MAX_HEIGHT = 480;
+const MAX_RAG_HEIGHT = 520;
 const ALIAS_ROW_HEIGHT = 42;
 const MEMORY_ROW_HEIGHT = 82;
 const CONFIRM_BAR_HEIGHT = 56;
 const TIER2_BANNER_HEIGHT = 64;
+const UTILITY_CARD_HEIGHT = 68;
 const NOTICE_HEIGHT = 38;
 const DROPDOWN_CHROME = 18;
 
@@ -102,21 +136,52 @@ function renderSnippet(snippet: string, fallbackText: string, windowTitle: strin
 
 function detectScopeLabel(query: string): string | null {
   const lower = query.trim().toLowerCase();
+  if (lower.startsWith("?")) return "Ask RAG";
+  if (lower.startsWith("ask:")) return "Ask RAG";
   if (lower.startsWith("file:")) return "Files";
   if (lower.startsWith("screen:")) return "Screens";
   if (lower.startsWith("clip:")) return "Clipboard";
+  if (lower.startsWith("snip:")) return "Snippets";
   return null;
 }
+
+function parseAskQuestion(raw: string): string | null {
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (trimmed.startsWith("?")) {
+    const rest = trimmed.slice(1).trim();
+    return rest || null;
+  }
+  if (lower.startsWith("ask:")) {
+    const rest = trimmed.slice(4).trim();
+    return rest || null;
+  }
+  return null;
+}
+
+const EMPTY_RAG_STATE: RagState = {
+  active: false,
+  requestId: 0,
+  question: "",
+  streaming: false,
+  answer: "",
+  sources: [],
+  offlineNotice: null,
+  error: null,
+};
 
 function suggestionBadgeLabel(item: SuggestionItem): string {
   if (item.kind === "action") return "Action";
   if (item.kind === "workflow") return "Workflow";
+  if (item.kind === "snippet") return "Snippet";
+  if (item.kind === "plugin") return "Plugin";
   return "Action";
 }
 
 export function App() {
   const [query, setQuery] = useState("");
   const [suggestions, setSuggestions] = useState<SuggestionItem[]>([]);
+  const [utilityResult, setUtilityResult] = useState<UtilityResult | null>(null);
   const [tier2Preview, setTier2Preview] = useState<Tier2Preview | null>(null);
   const [memoryHits, setMemoryHits] = useState<MemorySearchHit[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -124,27 +189,35 @@ export function App() {
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation | null>(null);
   const [isListening, setIsListening] = useState(false);
   const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [ragState, setRagState] = useState<RagState>(EMPTY_RAG_STATE);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const shownAtRef = useRef<number>(0);
   const isHidingRef = useRef(false);
   const pendingConfirmRef = useRef<PendingConfirmation | null>(null);
   pendingConfirmRef.current = pendingConfirm;
+  const ragRequestRef = useRef<number>(0);
+  const ragStreamingRef = useRef<boolean>(false);
+  ragStreamingRef.current = ragState.streaming;
 
   const syncWindowHeight = useCallback(
     async (opts: {
       aliasCount: number;
       memoryCount: number;
+      hasUtility: boolean;
       hasTier2: boolean;
       hasConfirm: boolean;
       hasNotice: boolean;
       hasPreview: boolean;
+      hasRag: boolean;
     }) => {
       const win = getCurrentWindow();
       let targetHeight = BASE_HEIGHT;
 
       if (opts.hasPreview) {
         targetHeight = MAX_HEIGHT;
+      } else if (opts.hasRag) {
+        targetHeight = MAX_RAG_HEIGHT;
       } else {
         let extra = 0;
         if (opts.hasConfirm) {
@@ -153,13 +226,17 @@ export function App() {
         if (opts.hasNotice) {
           extra += NOTICE_HEIGHT;
         }
-        if (opts.hasTier2) {
+        if (opts.hasUtility) {
+          extra += UTILITY_CARD_HEIGHT;
+        } else if (opts.hasTier2) {
           extra += TIER2_BANNER_HEIGHT;
         }
-        if (opts.memoryCount > 0) {
-          extra += DROPDOWN_CHROME + opts.memoryCount * MEMORY_ROW_HEIGHT;
-        } else if (opts.aliasCount > 1) {
-          extra += DROPDOWN_CHROME + opts.aliasCount * ALIAS_ROW_HEIGHT;
+        if (!opts.hasUtility) {
+          if (opts.memoryCount > 0) {
+            extra += DROPDOWN_CHROME + opts.memoryCount * MEMORY_ROW_HEIGHT;
+          } else if (opts.aliasCount > 1) {
+            extra += DROPDOWN_CHROME + opts.aliasCount * ALIAS_ROW_HEIGHT;
+          }
         }
         targetHeight = Math.min(MAX_HEIGHT, BASE_HEIGHT + extra);
       }
@@ -180,6 +257,7 @@ export function App() {
       const pending = pendingConfirmRef.current;
       setQuery("");
       setSuggestions([]);
+      setUtilityResult(null);
       setTier2Preview(null);
       setMemoryHits([]);
       setSelectedIndex(0);
@@ -187,9 +265,12 @@ export function App() {
       setPendingConfirm(null);
       setIsListening(false);
       setVoiceError(null);
+      setRagState(EMPTY_RAG_STATE);
+      ragRequestRef.current = 0;
       const win = getCurrentWindow();
       await win.setSize(new LogicalSize(BASE_WIDTH, BASE_HEIGHT));
       await win.hide();
+      void invoke("cancel_ask").catch(() => {});
       void invoke("unload_text_embedder").catch(() => {});
       if (pending) {
         void invoke("cancel_pending_action", { actionId: pending.actionId }).catch(() => {});
@@ -243,6 +324,80 @@ export function App() {
     [hideWindow],
   );
 
+  const startAskMemory = useCallback(
+    async (question: string) => {
+      setSuggestions([]);
+      setUtilityResult(null);
+      setTier2Preview(null);
+      setMemoryHits([]);
+      setPendingConfirm(null);
+      setVoiceError(null);
+      try {
+        const reqId = await invoke<number>("ask_memory", { question });
+        ragRequestRef.current = reqId;
+        setRagState({
+          active: true,
+          requestId: reqId,
+          question,
+          streaming: true,
+          answer: "",
+          sources: [],
+          offlineNotice: null,
+          error: null,
+        });
+      } catch (err) {
+        setRagState({
+          active: true,
+          requestId: 0,
+          question,
+          streaming: false,
+          answer: "",
+          sources: [],
+          offlineNotice: null,
+          error: String(err),
+        });
+      }
+    },
+    [],
+  );
+
+  const openCitation = useCallback(
+    async (src: RagSourceItem) => {
+      if (src.kind === "Clip") {
+        await invoke("copy_clipboard_item", { text: src.excerpt }).catch(() => {});
+        await hideWindow();
+        return;
+      }
+      if ((src.kind === "File" || src.kind === "PDF") && (src.file_path || src.source_path)) {
+        await invoke("open_file_hit", {
+          filePath: src.file_path ?? src.source_path,
+          pageNumber: src.page_number,
+        }).catch(() => {});
+        await hideWindow();
+        return;
+      }
+      if (src.image_path) {
+        setPreviewHit({
+          id: src.capture_id ?? src.index,
+          result_kind: "screen",
+          captured_at: src.timestamp,
+          app_name: src.app_name,
+          window_title: src.title,
+          source_path: src.source_path,
+          image_path: src.image_path,
+          file_path: src.file_path,
+          file_type: null,
+          page_number: src.page_number,
+          ocr_text: src.excerpt,
+          snippet: src.excerpt,
+          match_source: "hybrid",
+          score: 1,
+        });
+      }
+    },
+    [hideWindow],
+  );
+
   const runCommand = useCallback(
     async (commandText: string) => {
       const trimmed = commandText.trim();
@@ -251,13 +406,35 @@ export function App() {
         return;
       }
 
+      const askQ = parseAskQuestion(trimmed);
+      if (askQ) {
+        await startAskMemory(askQ);
+        return;
+      }
+
       try {
         const res = await invoke<ExecuteResult>("execute_query", { input: trimmed });
+        if (res.action === "ask_memory" && res.target) {
+          await startAskMemory(res.target);
+          return;
+        }
         if (res.status === "confirm_required" && res.action_id && res.summary) {
           setPendingConfirm({ actionId: res.action_id, summary: res.summary });
           return;
         }
-        if (res.action === "memory_search" && res.memory_hits.length > 0) {
+        if (res.action === "plugin_text") {
+          setUtilityResult({
+            kind_label: "Plugin",
+            expression: res.trigger ?? trimmed,
+            answer: res.target ?? res.message,
+            detail: `${res.trigger ?? "Plugin"} output (copied to clipboard)`,
+          });
+          return;
+        }
+        if (
+          (res.action === "memory_search" || res.action === "plugin_items") &&
+          res.memory_hits.length > 0
+        ) {
           setMemoryHits(res.memory_hits);
           setSelectedIndex(0);
           return;
@@ -267,7 +444,7 @@ export function App() {
       }
       await hideWindow();
     },
-    [hideWindow],
+    [hideWindow, startAskMemory],
   );
 
   useEffect(() => {
@@ -278,22 +455,52 @@ export function App() {
       shownAtRef.current = Date.now();
       setQuery("");
       setSuggestions([]);
+      setUtilityResult(null);
       setTier2Preview(null);
       setMemoryHits([]);
       setSelectedIndex(0);
       setPreviewHit(null);
       setPendingConfirm(null);
       setVoiceError(null);
+      setRagState(EMPTY_RAG_STATE);
+      ragRequestRef.current = 0;
       void syncWindowHeight({
         aliasCount: 0,
         memoryCount: 0,
+        hasUtility: false,
         hasTier2: false,
         hasConfirm: false,
         hasNotice: false,
         hasPreview: false,
+        hasRag: false,
       });
       focusInput();
     }).then((u) => unlisteners.push(u));
+
+    listen<{ request_id: number; sources: RagSourceItem[] }>("rag_sources", (event) => {
+      if (event.payload.request_id !== ragRequestRef.current) return;
+      setRagState((prev) => ({ ...prev, sources: event.payload.sources }));
+    }).then((u) => unlisteners.push(u));
+
+    listen<{ request_id: number; token: string }>("rag_token", (event) => {
+      if (event.payload.request_id !== ragRequestRef.current) return;
+      setRagState((prev) => ({ ...prev, answer: prev.answer + event.payload.token }));
+    }).then((u) => unlisteners.push(u));
+
+    listen<{ request_id: number; cancelled: boolean; offline: boolean; error: string | null }>(
+      "rag_done",
+      (event) => {
+        if (event.payload.request_id !== ragRequestRef.current) return;
+        setRagState((prev) => ({
+          ...prev,
+          streaming: false,
+          offlineNotice: event.payload.offline
+            ? event.payload.error || "Local LLM server is offline."
+            : null,
+          error: !event.payload.offline ? event.payload.error : null,
+        }));
+      },
+    ).then((u) => unlisteners.push(u));
 
     listen("voice-listening-started", () => {
       shownAtRef.current = Date.now();
@@ -353,6 +560,7 @@ export function App() {
 
     if (!trimmed) {
       setSuggestions([]);
+      setUtilityResult(null);
       setTier2Preview(null);
       setMemoryHits([]);
       setSelectedIndex(0);
@@ -362,58 +570,96 @@ export function App() {
     setPendingConfirm(null);
 
     const lower = trimmed.toLowerCase();
+    const isAskMode = lower.startsWith("?") || lower.startsWith("ask:");
+    if (isAskMode) {
+      setUtilityResult(null);
+      setSuggestions([]);
+      setTier2Preview(null);
+      setMemoryHits([]);
+      return;
+    }
+
+    setRagState(EMPTY_RAG_STATE);
     const hasScopePrefix =
       lower.startsWith("file:") ||
       lower.startsWith("screen:") ||
-      lower.startsWith("clip:");
+      lower.startsWith("clip:") ||
+      lower.startsWith("snip:");
 
-    const suggestionPromise = hasScopePrefix
-      ? Promise.resolve<SuggestionItem[]>([])
-      : invoke<SuggestionItem[]>("get_suggestions", { prefix: trimmed });
+    if (!hasScopePrefix) {
+      invoke<UtilityResult | null>("evaluate_utility", { input: trimmed })
+        .then((util) => {
+          if (cancelled) return;
+          if (util) {
+            setUtilityResult(util);
+            setSuggestions([]);
+            setTier2Preview(null);
+            setMemoryHits([]);
+            return;
+          }
+          setUtilityResult(null);
+          runSuggestionsAndMemory();
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setUtilityResult(null);
+            runSuggestionsAndMemory();
+          }
+        });
+    } else {
+      setUtilityResult(null);
+      runSuggestionsAndMemory();
+    }
 
-    suggestionPromise
-      .then((items) => {
-        if (cancelled) return;
-        setSuggestions(items);
-        setSelectedIndex(0);
+    function runSuggestionsAndMemory() {
+      const suggestionPromise = hasScopePrefix
+        ? Promise.resolve<SuggestionItem[]>([])
+        : invoke<SuggestionItem[]>("get_suggestions", { prefix: trimmed });
 
-        if (items.length > 0) {
-          setTier2Preview(null);
-          setMemoryHits([]);
-        } else {
-          const delay = lower.startsWith("clip:") ? 40 : 150;
-          searchTimer = window.setTimeout(() => {
-            Promise.all([
-              lower.startsWith("clip:")
-                ? Promise.resolve(null)
-                : invoke<Tier2Preview | null>("resolve_tier2_preview", { input: trimmed }),
-              invoke<MemorySearchHit[]>("search_memory", { query: trimmed, limit: 8 }),
-            ])
-              .then(([t2, hits]) => {
-                if (cancelled) return;
-                setTier2Preview(t2);
-                setMemoryHits(
-                  t2
-                    ? hits.filter(
-                        (h) => !(h.result_kind === t2.hit.result_kind && h.id === t2.hit.id),
-                      )
-                    : hits,
-                );
-                setSelectedIndex(0);
-              })
-              .catch((err) => {
-                if (!cancelled) {
-                  console.error("Tier 2/3 live search failed:", err);
-                }
-              });
-          }, delay);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          console.error("get_suggestions failed:", err);
-        }
-      });
+      suggestionPromise
+        .then((items) => {
+          if (cancelled) return;
+          setSuggestions(items);
+          setSelectedIndex(0);
+
+          if (items.length > 0) {
+            setTier2Preview(null);
+            setMemoryHits([]);
+          } else {
+            const delay = lower.startsWith("clip:") || lower.startsWith("snip:") ? 40 : 150;
+            searchTimer = window.setTimeout(() => {
+              Promise.all([
+                lower.startsWith("clip:") || lower.startsWith("snip:")
+                  ? Promise.resolve(null)
+                  : invoke<Tier2Preview | null>("resolve_tier2_preview", { input: trimmed }),
+                invoke<MemorySearchHit[]>("search_memory", { query: trimmed, limit: 8 }),
+              ])
+                .then(([t2, hits]) => {
+                  if (cancelled) return;
+                  setTier2Preview(t2);
+                  setMemoryHits(
+                    t2
+                      ? hits.filter(
+                          (h) => !(h.result_kind === t2.hit.result_kind && h.id === t2.hit.id),
+                        )
+                      : hits,
+                  );
+                  setSelectedIndex(0);
+                })
+                .catch((err) => {
+                  if (!cancelled) {
+                    console.error("Tier 2/3 live search failed:", err);
+                  }
+                });
+            }, delay);
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            console.error("get_suggestions failed:", err);
+          }
+        });
+    }
 
     return () => {
       cancelled = true;
@@ -427,32 +673,54 @@ export function App() {
     void syncWindowHeight({
       aliasCount: suggestions.length,
       memoryCount: memoryHits.length,
+      hasUtility: Boolean(utilityResult),
       hasTier2: Boolean(tier2Preview) && suggestions.length === 0,
       hasConfirm: Boolean(pendingConfirm),
       hasNotice: Boolean(voiceError),
       hasPreview: Boolean(previewHit),
+      hasRag: ragState.active,
     });
   }, [
     suggestions.length,
     memoryHits.length,
+    utilityResult,
     tier2Preview,
     pendingConfirm,
     voiceError,
     previewHit,
+    ragState.active,
     syncWindowHeight,
   ]);
 
   const confirmPending = useCallback(async () => {
     if (!pendingConfirm) return;
+    const id = pendingConfirm.actionId;
+    setPendingConfirm(null);
     try {
-      await invoke<ExecuteResult>("confirm_action", {
-        actionId: pendingConfirm.actionId,
+      const res = await invoke<ExecuteResult>("confirm_action", {
+        actionId: id,
       });
+      if (res.action === "plugin_text") {
+        setSuggestions([]);
+        setMemoryHits([]);
+        setUtilityResult({
+          kind_label: "Plugin",
+          expression: res.trigger ?? "Plugin",
+          answer: res.target ?? res.message,
+          detail: `${res.trigger ?? "Plugin"} output (copied to clipboard)`,
+        });
+        return;
+      }
+      if (res.action === "plugin_items" && res.memory_hits.length > 0) {
+        setSuggestions([]);
+        setMemoryHits(res.memory_hits);
+        setSelectedIndex(0);
+        return;
+      }
     } catch (err) {
       console.error("confirm_action failed:", err);
-    } finally {
-      await hideWindow();
     }
+    await hideWindow();
   }, [pendingConfirm, hideWindow]);
 
   const cancelPending = useCallback(() => {
@@ -467,6 +735,8 @@ export function App() {
       e.preventDefault();
       if (previewHit) {
         setPreviewHit(null);
+      } else if (ragStreamingRef.current) {
+        void invoke("cancel_ask").catch(() => {});
       } else if (pendingConfirm) {
         cancelPending();
       } else {
@@ -506,7 +776,13 @@ export function App() {
 
     if (e.key === "Enter") {
       e.preventDefault();
-      if (suggestions.length > 0) {
+      if (utilityResult) {
+        void invoke("copy_clipboard_item", { text: utilityResult.answer })
+          .catch(() => navigator.clipboard.writeText(utilityResult.answer))
+          .finally(() => {
+            void hideWindow();
+          });
+      } else if (suggestions.length > 0) {
         const topMatch = suggestions[selectedIndex] ?? suggestions[0];
         void runCommand(topMatch ? topMatch.trigger : query);
       } else if (tier2Preview) {
@@ -515,6 +791,10 @@ export function App() {
         const hit = memoryHits[selectedIndex] ?? memoryHits[0];
         if (hit) {
           if (hit.result_kind === "file") {
+            void openFileHit(hit);
+          } else if (hit.result_kind === "snippet" && hit.source_path) {
+            void runCommand(`!${hit.source_path}`);
+          } else if (hit.result_kind === "plugin" && (hit.file_path || hit.source_path)) {
             void openFileHit(hit);
           } else {
             void copyMemoryText(hit);
@@ -528,6 +808,30 @@ export function App() {
 
   const activeSuggestion = suggestions[selectedIndex] ?? suggestions[0];
   const scopeLabel = detectScopeLabel(query);
+  const askQuestionPreview = parseAskQuestion(query);
+
+  const renderCitedAnswer = (text: string, sources: RagSourceItem[]) => {
+    const parts = text.split(/(\[\d+\])/g);
+    return parts.map((part, idx) => {
+      const m = /^\[(\d+)\]$/.exec(part);
+      if (!m) return <Fragment key={idx}>{part}</Fragment>;
+      const num = Number(m[1]);
+      const src = sources.find((s) => s.index === num);
+      if (!src) return <Fragment key={idx}>{part}</Fragment>;
+      return (
+        <button
+          key={idx}
+          type="button"
+          className="inline-cite-chip"
+          title={`${src.kind}: ${src.title}`}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => void openCitation(src)}
+        >
+          [{num}]
+        </button>
+      );
+    });
+  };
 
   return (
     <main className="shell">
@@ -566,7 +870,19 @@ export function App() {
           autoFocus
         />
 
-        {activeSuggestion ? (
+        {askQuestionPreview ? (
+          <span className="hint-pill rag-pill">
+            <span className="kind-badge kind-rag">Ask AI</span>
+            <span className="hint-label">{askQuestionPreview}</span>
+            <kbd>Enter</kbd>
+          </span>
+        ) : utilityResult ? (
+          <span className="hint-pill utility-pill">
+            <span className="kind-badge kind-utility">{utilityResult.kind_label}</span>
+            <span className="hint-label">{utilityResult.answer}</span>
+            <kbd>Enter</kbd>
+          </span>
+        ) : activeSuggestion ? (
           <span className="hint-pill">
             <span className={`kind-badge kind-${activeSuggestion.kind}`}>
               {suggestionBadgeLabel(activeSuggestion)}
@@ -658,7 +974,110 @@ export function App() {
         </div>
       )}
 
-      {suggestions.length === 0 && tier2Preview && (
+      {ragState.active && (
+        <section className="rag-panel" aria-label="Local RAG Answer">
+          <div className="rag-header">
+            <div className="rag-title-group">
+              <span className="kind-badge kind-rag">Local RAG</span>
+              <span className="rag-status-text">
+                {ragState.streaming
+                  ? "Streaming from localhost..."
+                  : ragState.offlineNotice
+                    ? "Local LLM offline (sources ready)"
+                    : "Answer ready"}
+              </span>
+            </div>
+            <div className="rag-actions">
+              {ragState.streaming && (
+                <button
+                  type="button"
+                  className="copy-button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void invoke("cancel_ask")}
+                >
+                  Stop (Esc)
+                </button>
+              )}
+              {ragState.answer && (
+                <button
+                  type="button"
+                  className="copy-button primary"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() =>
+                    void invoke("copy_clipboard_item", { text: ragState.answer }).finally(() =>
+                      void hideWindow(),
+                    )
+                  }
+                >
+                  Copy Answer
+                </button>
+              )}
+            </div>
+          </div>
+
+          {ragState.offlineNotice && (
+            <div className="rag-offline-banner">{ragState.offlineNotice}</div>
+          )}
+          {ragState.error && <div className="rag-error-banner">{ragState.error}</div>}
+
+          <div className="rag-answer-body">
+            {ragState.answer ? (
+              <p className="rag-answer-text">
+                {renderCitedAnswer(ragState.answer, ragState.sources)}
+              </p>
+            ) : ragState.streaming ? (
+              <p className="rag-answer-placeholder">Thinking with local model...</p>
+            ) : null}
+          </div>
+
+          {ragState.sources.length > 0 && (
+            <div className="rag-sources-list">
+              {ragState.sources.map((src) => (
+                <button
+                  key={src.index}
+                  type="button"
+                  className="rag-source-chip"
+                  title={src.excerpt}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void openCitation(src)}
+                >
+                  <span className="rag-cite-num">[{src.index}]</span>
+                  <span className="rag-cite-kind">
+                    {src.kind}
+                    {src.page_number ? ` p.${src.page_number}` : ""}
+                  </span>
+                  <span className="rag-cite-title">{src.title}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {!ragState.active && utilityResult && (
+        <div
+          className="utility-card"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            void invoke("copy_clipboard_item", { text: utilityResult.answer })
+              .catch(() => navigator.clipboard.writeText(utilityResult.answer))
+              .finally(() => {
+                void hideWindow();
+              });
+          }}
+        >
+          <span className="kind-badge kind-utility">{utilityResult.kind_label}</span>
+          <div className="utility-main">
+            <strong className="utility-answer">{utilityResult.answer}</strong>
+            <span className="utility-detail">{utilityResult.detail}</span>
+          </div>
+          <span className="utility-copy-hint">
+            <kbd>Enter</kbd> Copy
+          </span>
+        </div>
+      )}
+
+      {!utilityResult && suggestions.length === 0 && tier2Preview && (
         <div
           className="tier2-card"
           onMouseDown={(e) => {
@@ -717,6 +1136,8 @@ export function App() {
             const isSelected = idx === selectedIndex;
             const isFile = hit.result_kind === "file";
             const isClip = hit.result_kind === "clip";
+            const isSnippet = hit.result_kind === "snippet";
+            const isPlugin = hit.result_kind === "plugin";
 
             return (
               <li
@@ -754,13 +1175,21 @@ export function App() {
                       {(hit.file_type ?? "FILE").toUpperCase()}
                     </span>
                   </button>
-                ) : isClip ? (
+                ) : isClip || isSnippet || isPlugin ? (
                   <button
                     type="button"
-                    className="file-icon-box is-clip"
-                    title="Copy clipboard item"
+                    className={`file-icon-box ${isSnippet ? "is-snippet" : isPlugin ? "is-plugin" : "is-clip"}`}
+                    title={isSnippet ? "Expand & paste snippet" : "Copy item"}
                     onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => void copyMemoryText(hit)}
+                    onClick={() => {
+                      if (isSnippet && hit.source_path) {
+                        void runCommand(`!${hit.source_path}`);
+                      } else if (isPlugin && (hit.file_path || hit.source_path)) {
+                        void openFileHit(hit);
+                      } else {
+                        void copyMemoryText(hit);
+                      }
+                    }}
                   >
                     <svg width="19" height="19" viewBox="0 0 24 24" fill="none">
                       <path
@@ -771,7 +1200,9 @@ export function App() {
                         strokeLinejoin="round"
                       />
                     </svg>
-                    <span className="file-kind-tag">CLIP</span>
+                    <span className="file-kind-tag">
+                      {isSnippet ? "SNIP" : isPlugin ? "PLUG" : "CLIP"}
+                    </span>
                   </button>
                 ) : (
                   <button
@@ -796,7 +1227,11 @@ export function App() {
                     e.preventDefault();
                     if (isFile) {
                       void openFileHit(hit);
-                    } else if (isClip) {
+                    } else if (isSnippet && hit.source_path) {
+                      void runCommand(`!${hit.source_path}`);
+                    } else if (isPlugin && (hit.file_path || hit.source_path)) {
+                      void openFileHit(hit);
+                    } else if (isClip || isPlugin) {
                       void copyMemoryText(hit);
                     } else {
                       setPreviewHit(hit);
@@ -806,16 +1241,32 @@ export function App() {
                   <div className="memory-header">
                     <span
                       className={`kind-badge kind-${
-                        isFile ? "file" : isClip ? "clip" : "screen"
+                        isFile
+                          ? "file"
+                          : isSnippet
+                            ? "snippet"
+                            : isPlugin
+                              ? "plugin"
+                              : isClip
+                                ? "clip"
+                                : "screen"
                       }`}
                     >
-                      {isFile ? "File" : isClip ? "Clip" : "Screen"}
+                      {isFile
+                        ? "File"
+                        : isSnippet
+                          ? "Snippet"
+                          : isPlugin
+                            ? "Plugin"
+                            : isClip
+                              ? "Clip"
+                              : "Screen"}
                     </span>
                     <span className="memory-app">{hit.app_name}</span>
                     {isFile && hit.page_number && (
                       <span className="pdf-page-badge">Page {hit.page_number}</span>
                     )}
-                    {!isClip && (
+                    {!isClip && !isSnippet && !isPlugin && (
                       <span className={`memory-source source-${hit.match_source || "text"}`}>
                         {hit.match_source === "hybrid"
                           ? "Hybrid"

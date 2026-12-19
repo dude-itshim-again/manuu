@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 interface WatchedFolderInfo {
   id: number;
@@ -95,7 +96,115 @@ interface BackupSummary {
   workflows_count: number;
 }
 
-type DashTab = "folders" | "workflows" | "privacy" | "health";
+interface HotkeyStateDto {
+  launcher: string;
+  voice: string;
+  snipper: string;
+  launcher_error: string | null;
+  voice_error: string | null;
+  snipper_error: string | null;
+}
+
+interface SetupStatus {
+  browser_detected: boolean;
+  browser_name: string | null;
+  ocr_available: boolean;
+  models_ready: boolean;
+  has_watched_folder: boolean;
+  hotkeys_ok: boolean;
+  hotkey_launcher: string;
+  hotkey_voice: string;
+  hotkey_snipper: string;
+  hotkey_error: string | null;
+  all_complete: boolean;
+}
+
+interface SnippetRecord {
+  id: number;
+  trigger: string;
+  title: string;
+  body: string;
+  tags: string;
+  use_count: number;
+}
+
+interface DiscoveredPlugin {
+  id: string;
+  name: string;
+  trigger: string;
+  command: string;
+  args: string[];
+  timeout_ms: number;
+  output_mode: string;
+  plugin_dir: string;
+  trusted: boolean;
+}
+
+interface LlmSettingsDto {
+  base_url: string;
+  model: string;
+  max_sources: number;
+}
+
+interface LlmHealthResult {
+  online: boolean;
+  base_url: string;
+  available_models: string[];
+  error: string | null;
+}
+
+type DashTab = "folders" | "workflows" | "snippets" | "plugins" | "privacy" | "health" | "llm";
+
+function previewSnippetPlaceholders(body: string): string {
+  const now = new Date();
+  const dateStr = now.toISOString().slice(0, 10);
+  const timeStr = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+  return body
+    .replace(/\{\{date\}\}/g, dateStr)
+    .replace(/\{\{time\}\}/g, timeStr)
+    .replace(/\{\{clipboard\}\}/g, "<clipboard text>")
+    .replace(/\{\{uuid\}\}/g, "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx");
+}
+
+function formatKeyEventCombo(e: React.KeyboardEvent<HTMLInputElement>): string | null {
+  const mods: string[] = [];
+  if (e.ctrlKey) mods.push("Ctrl");
+  if (e.altKey) mods.push("Alt");
+  if (e.shiftKey) mods.push("Shift");
+  if (e.metaKey) mods.push("Super");
+  if (mods.length === 0) return null;
+
+  const ignoreCodes = new Set([
+    "ControlLeft",
+    "ControlRight",
+    "ShiftLeft",
+    "ShiftRight",
+    "AltLeft",
+    "AltRight",
+    "MetaLeft",
+    "MetaRight",
+  ]);
+  if (ignoreCodes.has(e.code)) return null;
+
+  let keyName: string | null = null;
+  if (e.code === "Space") keyName = "Space";
+  else if (e.code === "Enter") keyName = "Enter";
+  else if (e.code === "Tab") keyName = "Tab";
+  else if (e.code === "Backspace") keyName = "Backspace";
+  else if (e.code === "Backquote") keyName = "Backquote";
+  else if (e.code === "Slash") keyName = "Slash";
+  else if (e.code === "Period") keyName = "Period";
+  else if (e.code === "Comma") keyName = "Comma";
+  else if (e.code === "Minus") keyName = "Minus";
+  else if (e.code === "Equal") keyName = "Equal";
+  else if (e.code === "Semicolon") keyName = "Semicolon";
+  else if (e.code.startsWith("Key") && e.code.length === 4) keyName = e.code.slice(3);
+  else if (e.code.startsWith("Digit") && e.code.length === 6) keyName = e.code.slice(5);
+  else if (/^F([1-9]|1[0-2])$/.test(e.code)) keyName = e.code;
+
+  if (!keyName) return null;
+  return `${mods.join("+")}+${keyName}`;
+}
 
 const SYS_ACTIONS = [
   "mute",
@@ -175,21 +284,119 @@ export function Dashboard() {
   const [backupPassphrase, setBackupPassphrase] = useState("");
   const [maintBusy, setMaintBusy] = useState(false);
 
+  // Stage 9: Setup checklist, hotkeys & log viewer
+  const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
+  const [setupDismissed, setSetupDismissed] = useState(false);
+  const [hotkeys, setHotkeys] = useState<HotkeyStateDto | null>(null);
+  const [launcherHotkeyInput, setLauncherHotkeyInput] = useState("Ctrl+Shift+Space");
+  const [voiceHotkeyInput, setVoiceHotkeyInput] = useState("Ctrl+Shift+V");
+  const [snipperHotkeyInput, setSnipperHotkeyInput] = useState("Ctrl+Shift+O");
+  const [recordingTarget, setRecordingTarget] = useState<"launcher" | "voice" | "snipper" | null>(
+    null,
+  );
+  const [logsExpanded, setLogsExpanded] = useState(false);
+  const [logLines, setLogLines] = useState<string[]>([]);
+
+  // Stage 11: Snippets & Plugins
+  const [snippetsList, setSnippetsList] = useState<SnippetRecord[]>([]);
+  const [editingSnipId, setEditingSnipId] = useState<number | null>(null);
+  const [snipTrigger, setSnipTrigger] = useState("");
+  const [snipTitle, setSnipTitle] = useState("");
+  const [snipBody, setSnipBody] = useState("");
+  const [snipTags, setSnipTags] = useState("");
+  const [autoPasteSnippets, setAutoPasteSnippets] = useState(true);
+  const [pluginsList, setPluginsList] = useState<DiscoveredPlugin[]>([]);
+
+  // Stage 10: Local LLM & Daily Recap
+  const [llmBaseUrl, setLlmBaseUrl] = useState("http://127.0.0.1:11434/v1");
+  const [llmModel, setLlmModel] = useState("qwen2.5:3b");
+  const [ragMaxSources, setRagMaxSources] = useState(6);
+  const [llmHealth, setLlmHealth] = useState<LlmHealthResult | null>(null);
+  const [recapRangeLabel, setRecapRangeLabel] = useState("Today");
+  const [recapMarkdown, setRecapMarkdown] = useState("");
+  const [recapStreaming, setRecapStreaming] = useState(false);
+  const recapReqRef = useRef<number>(0);
+
   const refreshAll = useCallback(async () => {
     try {
-      const [folderList, indexStats, wfList, diagReport] = await Promise.all([
+      const [
+        folderList,
+        indexStats,
+        wfList,
+        diagReport,
+        setup,
+        hk,
+        snipList,
+        plugList,
+        autoPaste,
+      ] = await Promise.all([
         invoke<WatchedFolderInfo[]>("list_watched_folders"),
         invoke<IndexStats>("get_index_stats"),
         invoke<WorkflowRecord[]>("list_workflows"),
         invoke<DiagnosticsReport>("get_diagnostics"),
+        invoke<SetupStatus>("get_setup_status"),
+        invoke<HotkeyStateDto>("get_hotkey_settings"),
+        invoke<SnippetRecord[]>("list_snippets"),
+        invoke<DiscoveredPlugin[]>("list_plugins"),
+        invoke<boolean>("get_auto_paste_snippets"),
       ]);
       setFolders(folderList);
       setStats(indexStats);
       setWorkflows(wfList);
       setDiag(diagReport);
+      setSetupStatus(setup);
+      setHotkeys(hk);
+      setSnippetsList(snipList);
+      setPluginsList(plugList);
+      setAutoPasteSnippets(autoPaste);
+      setRecordingTarget((curr) => {
+        if (curr !== "launcher") setLauncherHotkeyInput(hk.launcher);
+        if (curr !== "voice") setVoiceHotkeyInput(hk.voice);
+        if (curr !== "snipper") setSnipperHotkeyInput(hk.snipper);
+        return curr;
+      });
     } catch (err) {
       setErrorMsg(String(err));
     }
+  }, []);
+
+  useEffect(() => {
+    void invoke<LlmSettingsDto>("get_llm_settings")
+      .then((s) => {
+        setLlmBaseUrl(s.base_url);
+        setLlmModel(s.model);
+        setRagMaxSources(s.max_sources);
+      })
+      .catch(() => {});
+
+    const unlisteners: Array<() => void> = [];
+    listen<{ request_id: number; token: string }>("recap_token", (event) => {
+      if (event.payload.request_id !== recapReqRef.current) return;
+      setRecapMarkdown((prev) => prev + event.payload.token);
+    }).then((u) => unlisteners.push(u));
+
+    listen<{
+      request_id: number;
+      range_label: string;
+      cancelled: boolean;
+      offline: boolean;
+      error: string | null;
+    }>("recap_done", (event) => {
+      if (event.payload.request_id !== recapReqRef.current) return;
+      setRecapStreaming(false);
+      setRecapRangeLabel(event.payload.range_label);
+      if (event.payload.offline) {
+        setStatusMsg(
+          `Generated local activity recap (${event.payload.range_label}; local LLM offline).`,
+        );
+      } else if (event.payload.error) {
+        setErrorMsg(event.payload.error);
+      }
+    }).then((u) => unlisteners.push(u));
+
+    return () => {
+      unlisteners.forEach((u) => u());
+    };
   }, []);
 
   useEffect(() => {
@@ -525,6 +732,233 @@ export function Dashboard() {
     }
   };
 
+  const handleSaveHotkey = async (kind: "launcher" | "voice" | "snipper", combo: string) => {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const updated = await invoke<HotkeyStateDto>("update_hotkey", {
+        kind,
+        shortcut: combo,
+      });
+      setHotkeys(updated);
+      setLauncherHotkeyInput(updated.launcher);
+      setVoiceHotkeyInput(updated.voice);
+      setSnipperHotkeyInput(updated.snipper);
+      setRecordingTarget(null);
+      const chosen =
+        kind === "launcher"
+          ? updated.launcher
+          : kind === "voice"
+            ? updated.voice
+            : updated.snipper;
+      setStatusMsg(`Updated ${kind} hotkey to ${chosen}.`);
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const resetSnippetForm = () => {
+    setEditingSnipId(null);
+    setSnipTrigger("");
+    setSnipTitle("");
+    setSnipBody("");
+    setSnipTags("");
+  };
+
+  const handleSaveSnippet = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const saved = await invoke<SnippetRecord>("save_snippet", {
+        id: editingSnipId,
+        trigger: snipTrigger,
+        title: snipTitle,
+        body: snipBody,
+        tags: snipTags,
+      });
+      setStatusMsg(`Saved snippet '!${saved.trigger}'.`);
+      resetSnippetForm();
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleDeleteSnippet = async (id: number) => {
+    setErrorMsg(null);
+    try {
+      await invoke("delete_snippet", { id });
+      if (editingSnipId === id) resetSnippetForm();
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleToggleAutoPaste = async () => {
+    setErrorMsg(null);
+    try {
+      const next = !autoPasteSnippets;
+      await invoke("set_auto_paste_snippets", { enabled: next });
+      setAutoPasteSnippets(next);
+      setStatusMsg(`Snippet auto-paste ${next ? "enabled" : "disabled"}.`);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleTogglePluginTrust = async (plugin: DiscoveredPlugin) => {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const next = !plugin.trusted;
+      await invoke("set_plugin_trusted", { pluginId: plugin.id, trusted: next });
+      setStatusMsg(
+        `Plugin '${plugin.name}' marked ${next ? "Trusted (runs directly)" : "Guarded (requires confirmation)"}.`,
+      );
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleReloadPlugins = async () => {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const list = await invoke<DiscoveredPlugin[]>("reload_plugins");
+      setPluginsList(list);
+      setStatusMsg(`Discovered ${list.length} local plugin(s).`);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleOpenPluginsFolder = async () => {
+    setErrorMsg(null);
+    try {
+      await invoke("open_plugins_folder");
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const loadRecentLogs = async () => {
+    try {
+      const lines = await invoke<string[]>("get_recent_logs", { lines: 120 });
+      setLogLines(lines);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleToggleLogs = async () => {
+    const next = !logsExpanded;
+    setLogsExpanded(next);
+    if (next) {
+      await loadRecentLogs();
+    }
+  };
+
+  const handleCopyLogs = async () => {
+    try {
+      const lines =
+        logLines.length > 0
+          ? logLines
+          : await invoke<string[]>("get_recent_logs", { lines: 120 });
+      const text = lines.length > 0 ? lines.join("\n") : "(No log lines recorded yet)";
+      await invoke("copy_clipboard_item", { text });
+      setStatusMsg(`Copied ${lines.length} log line(s) to clipboard.`);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleSaveLlmSettings = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const saved = await invoke<LlmSettingsDto>("save_llm_settings", {
+        baseUrl: llmBaseUrl,
+        model: llmModel,
+        maxSources: ragMaxSources,
+      });
+      setLlmBaseUrl(saved.base_url);
+      setLlmModel(saved.model);
+      setRagMaxSources(saved.max_sources);
+      setStatusMsg(`Saved localhost LLM config (${saved.base_url} · ${saved.model}).`);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleCheckLlm = async () => {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await invoke<LlmHealthResult>("check_local_llm", { baseUrl: llmBaseUrl });
+      setLlmHealth(res);
+      if (res.online) {
+        if (res.available_models.length > 0 && !res.available_models.includes(llmModel)) {
+          setLlmModel(res.available_models[0]);
+        }
+        setStatusMsg(
+          `Connected to local LLM (${res.available_models.length} model(s) detected).`,
+        );
+      } else if (res.error) {
+        setErrorMsg(res.error);
+      }
+    } catch (err) {
+      setLlmHealth(null);
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleGenerateRecap = async (range: "2h" | "today" | "yesterday", label: string) => {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setRecapRangeLabel(label);
+    setRecapMarkdown("");
+    setRecapStreaming(true);
+    try {
+      const reqId = await invoke<number>("generate_recap", { range });
+      recapReqRef.current = reqId;
+    } catch (err) {
+      setRecapStreaming(false);
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleCopyRecap = async () => {
+    if (!recapMarkdown.trim()) return;
+    try {
+      await invoke("copy_clipboard_item", { text: recapMarkdown });
+      setStatusMsg("Copied Daily Recap Markdown to clipboard.");
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleSaveRecapMd = async () => {
+    if (!recapMarkdown.trim()) return;
+    setErrorMsg(null);
+    try {
+      const slug = recapRangeLabel.toLowerCase().replace(/\s+/g, "-");
+      const savedPath = await invoke<string | null>("save_markdown_file", {
+        content: recapMarkdown,
+        defaultName: `manuu-recap-${slug}.md`,
+      });
+      if (savedPath) {
+        setStatusMsg(`Saved recap Markdown to ${savedPath}`);
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
   return (
     <div className="dashboard-root">
       <header className="dashboard-header">
@@ -547,6 +981,42 @@ export function Dashboard() {
           </button>
         </div>
       </header>
+
+      {setupStatus && !setupStatus.all_complete && !setupDismissed && (
+        <section className="setup-checklist" aria-label="First-run setup checklist">
+          <div className="setup-checklist-head">
+            <div>
+              <strong>First-Run Setup Checklist</strong>
+              <span className="setup-sub">Complete these checks for full offline recall &amp; speed</span>
+            </div>
+            <button
+              type="button"
+              className="dash-btn small"
+              onClick={() => setSetupDismissed(true)}
+            >
+              Dismiss
+            </button>
+          </div>
+          <div className="setup-items">
+            <span className={`setup-item${setupStatus.browser_detected ? " ok" : " warn"}`}>
+              {setupStatus.browser_detected ? "✓" : "!"} Browser (
+              {setupStatus.browser_name ?? "Not found"})
+            </span>
+            <span className={`setup-item${setupStatus.ocr_available ? " ok" : " warn"}`}>
+              {setupStatus.ocr_available ? "✓" : "!"} Windows OCR
+            </span>
+            <span className={`setup-item${setupStatus.models_ready ? " ok" : " warn"}`}>
+              {setupStatus.models_ready ? "✓" : "…"} ONNX Models
+            </span>
+            <span className={`setup-item${setupStatus.has_watched_folder ? " ok" : " warn"}`}>
+              {setupStatus.has_watched_folder ? "✓" : "!"} Watched Folder
+            </span>
+            <span className={`setup-item${setupStatus.hotkeys_ok ? " ok" : " warn"}`}>
+              {setupStatus.hotkeys_ok ? "✓" : "!"} Hotkeys ({setupStatus.hotkey_launcher})
+            </span>
+          </div>
+        </section>
+      )}
 
       {stats && (
         <section className="stats-grid">
@@ -601,6 +1071,24 @@ export function Dashboard() {
         <button
           type="button"
           role="tab"
+          aria-selected={activeTab === "snippets"}
+          className={`dash-tab${activeTab === "snippets" ? " active" : ""}`}
+          onClick={() => setActiveTab("snippets")}
+        >
+          Snippets ({snippetsList.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "plugins"}
+          className={`dash-tab${activeTab === "plugins" ? " active" : ""}`}
+          onClick={() => setActiveTab("plugins")}
+        >
+          Plugins ({pluginsList.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={activeTab === "privacy"}
           className={`dash-tab${activeTab === "privacy" ? " active" : ""}`}
           onClick={() => setActiveTab("privacy")}
@@ -615,6 +1103,15 @@ export function Dashboard() {
           onClick={() => setActiveTab("health")}
         >
           Health &amp; Backup
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "llm"}
+          className={`dash-tab${activeTab === "llm" ? " active" : ""}`}
+          onClick={() => setActiveTab("llm")}
+        >
+          Local LLM &amp; Recap
         </button>
       </nav>
 
@@ -1129,6 +1626,452 @@ export function Dashboard() {
                 </button>
               </div>
             </div>
+
+            <div className="folder-row">
+              <div className="folder-main">
+                <div className="folder-path">Global Hotkeys</div>
+                <div className="folder-meta">
+                  <span>
+                    Click a shortcut box and press your new key combo (or type e.g.{" "}
+                    <code>Ctrl+Alt+Space</code>)
+                    {hotkeys?.launcher_error ? ` · ${hotkeys.launcher_error}` : ""}
+                    {hotkeys?.voice_error ? ` · ${hotkeys.voice_error}` : ""}
+                    {hotkeys?.snipper_error ? ` · ${hotkeys.snipper_error}` : ""}
+                  </span>
+                </div>
+              </div>
+              <div className="folder-actions hotkey-controls">
+                <label className="hotkey-field">
+                  <span>Bar</span>
+                  <input
+                    type="text"
+                    className={`dash-input hotkey-input${recordingTarget === "launcher" ? " recording" : ""}`}
+                    value={
+                      recordingTarget === "launcher" ? "Press keys..." : launcherHotkeyInput
+                    }
+                    onFocus={() => setRecordingTarget("launcher")}
+                    onBlur={() => setRecordingTarget((c) => (c === "launcher" ? null : c))}
+                    onChange={(e) => setLauncherHotkeyInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (recordingTarget !== "launcher") return;
+                      e.preventDefault();
+                      const combo = formatKeyEventCombo(e);
+                      if (combo) {
+                        setLauncherHotkeyInput(combo);
+                        void handleSaveHotkey("launcher", combo);
+                      }
+                    }}
+                  />
+                </label>
+                <label className="hotkey-field">
+                  <span>Voice</span>
+                  <input
+                    type="text"
+                    className={`dash-input hotkey-input${recordingTarget === "voice" ? " recording" : ""}`}
+                    value={recordingTarget === "voice" ? "Press keys..." : voiceHotkeyInput}
+                    onFocus={() => setRecordingTarget("voice")}
+                    onBlur={() => setRecordingTarget((c) => (c === "voice" ? null : c))}
+                    onChange={(e) => setVoiceHotkeyInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (recordingTarget !== "voice") return;
+                      e.preventDefault();
+                      const combo = formatKeyEventCombo(e);
+                      if (combo) {
+                        setVoiceHotkeyInput(combo);
+                        void handleSaveHotkey("voice", combo);
+                      }
+                    }}
+                  />
+                </label>
+                <label className="hotkey-field">
+                  <span>OCR</span>
+                  <input
+                    type="text"
+                    className={`dash-input hotkey-input${recordingTarget === "snipper" ? " recording" : ""}`}
+                    value={recordingTarget === "snipper" ? "Press keys..." : snipperHotkeyInput}
+                    onFocus={() => setRecordingTarget("snipper")}
+                    onBlur={() => setRecordingTarget((c) => (c === "snipper" ? null : c))}
+                    onChange={(e) => setSnipperHotkeyInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (recordingTarget !== "snipper") return;
+                      e.preventDefault();
+                      const combo = formatKeyEventCombo(e);
+                      if (combo) {
+                        setSnipperHotkeyInput(combo);
+                        void handleSaveHotkey("snipper", combo);
+                      }
+                    }}
+                  />
+                </label>
+              </div>
+            </div>
+
+            <div className="folder-row log-panel-row">
+              <div className="log-panel-head">
+                <div className="folder-main">
+                  <div className="folder-path">Application Logs (app.log · 2 MB rotating)</div>
+                  <div className="folder-meta">
+                    <span>Structured background thread diagnostics &amp; panic trace</span>
+                  </div>
+                </div>
+                <div className="folder-actions">
+                  <button type="button" className="dash-btn" onClick={() => void handleToggleLogs()}>
+                    {logsExpanded ? "Hide Logs" : "Show Logs"}
+                  </button>
+                  <button
+                    type="button"
+                    className="dash-btn primary"
+                    onClick={() => void handleCopyLogs()}
+                  >
+                    Copy Logs
+                  </button>
+                </div>
+              </div>
+              {logsExpanded && (
+                <pre className="log-viewer">
+                  {logLines.length > 0 ? logLines.join("\n") : "(No log entries recorded yet.)"}
+                </pre>
+              )}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {activeTab === "llm" && (
+        <section className="watched-section">
+          <div className="section-header">
+            <div>
+              <h2 className="section-title">Local LLM Endpoint (Loopback-Only Privacy Gate)</h2>
+              <p className="section-desc">
+                Connects strictly to <code>http://127.0.0.1</code>, <code>http://localhost</code>,
+                or <code>http://[::1]</code> when you run <code>? &lt;question&gt;</code> or{" "}
+                <code>ask:</code>. External URLs are always rejected.
+              </p>
+            </div>
+            <div className="folder-actions">
+              <button type="button" className="dash-btn" onClick={() => void handleCheckLlm()}>
+                Check Connection
+              </button>
+            </div>
+          </div>
+
+          <form className="wf-form" onSubmit={(e) => void handleSaveLlmSettings(e)}>
+            <div className="llm-grid">
+              <label className="llm-field">
+                <span>Base URL (OpenAI-compatible /v1)</span>
+                <input
+                  type="text"
+                  className="dash-input"
+                  value={llmBaseUrl}
+                  onChange={(e) => setLlmBaseUrl(e.target.value)}
+                  placeholder="http://127.0.0.1:11434/v1"
+                />
+              </label>
+              <label className="llm-field">
+                <span>Model ID</span>
+                <input
+                  type="text"
+                  className="dash-input"
+                  list="detected-llm-models"
+                  value={llmModel}
+                  onChange={(e) => setLlmModel(e.target.value)}
+                  placeholder="qwen2.5:3b"
+                />
+                <datalist id="detected-llm-models">
+                  {llmHealth?.available_models.map((m) => (
+                    <option key={m} value={m} />
+                  ))}
+                </datalist>
+              </label>
+              <label className="llm-field small">
+                <span>Max Sources</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={12}
+                  className="dash-input"
+                  value={ragMaxSources}
+                  onChange={(e) => setRagMaxSources(Number(e.target.value))}
+                />
+              </label>
+            </div>
+
+            <div className="wf-form-actions">
+              <div className="folder-meta">
+                {llmHealth ? (
+                  llmHealth.online ? (
+                    <span className="llm-pill ok">
+                      Online · {llmHealth.available_models.length} model(s):{" "}
+                      {llmHealth.available_models.slice(0, 4).join(", ") || "none listed"}
+                    </span>
+                  ) : (
+                    <span className="llm-pill off">Offline ({llmHealth.error ?? "unreachable"})</span>
+                  )
+                ) : (
+                  <span>Click &ldquo;Check Connection&rdquo; to probe local models.</span>
+                )}
+              </div>
+              <button type="submit" className="dash-btn primary">
+                Save LLM Settings
+              </button>
+            </div>
+          </form>
+
+          <div className="section-header recap-header">
+            <div>
+              <h2 className="section-title">Daily Recap</h2>
+              <p className="section-desc">
+                Synthesizes top apps, visited links, modified files &amp; OCR highlights locally.
+              </p>
+            </div>
+            <div className="folder-actions">
+              <button
+                type="button"
+                className="dash-btn"
+                disabled={recapStreaming}
+                onClick={() => void handleGenerateRecap("2h", "Last 2 Hours")}
+              >
+                Last 2 Hours
+              </button>
+              <button
+                type="button"
+                className="dash-btn primary"
+                disabled={recapStreaming}
+                onClick={() => void handleGenerateRecap("today", "Today")}
+              >
+                Today
+              </button>
+              <button
+                type="button"
+                className="dash-btn"
+                disabled={recapStreaming}
+                onClick={() => void handleGenerateRecap("yesterday", "Yesterday")}
+              >
+                Yesterday
+              </button>
+            </div>
+          </div>
+
+          <div className="recap-box">
+            <div className="recap-toolbar">
+              <span className="folder-meta">
+                {recapStreaming
+                  ? `Generating ${recapRangeLabel} recap...`
+                  : recapMarkdown
+                    ? `${recapRangeLabel} Recap (${recapMarkdown.length} chars)`
+                    : "Choose a window above to generate a Markdown recap."}
+              </span>
+              <div className="folder-actions">
+                <button
+                  type="button"
+                  className="dash-btn small"
+                  disabled={!recapMarkdown.trim()}
+                  onClick={() => void handleCopyRecap()}
+                >
+                  Copy Markdown
+                </button>
+                <button
+                  type="button"
+                  className="dash-btn small primary"
+                  disabled={!recapMarkdown.trim()}
+                  onClick={() => void handleSaveRecapMd()}
+                >
+                  Save .md
+                </button>
+              </div>
+            </div>
+            {recapMarkdown && <pre className="log-viewer recap-md">{recapMarkdown}</pre>}
+          </div>
+        </section>
+      )}
+
+      {activeTab === "snippets" && (
+        <section className="watched-section">
+          <div className="section-header">
+            <div>
+              <h2 className="section-title">
+                {editingSnipId ? "Edit Snippet" : "Smart Reusable Snippets"}
+              </h2>
+              <p className="section-desc">
+                Run via <code>!trigger</code> or search <code>snip: &lt;query&gt;</code>. Supports{" "}
+                <code>{"{{date}}"}</code>, <code>{"{{time}}"}</code>,{" "}
+                <code>{"{{clipboard}}"}</code>, and <code>{"{{uuid}}"}</code>.
+              </p>
+            </div>
+            <div className="folder-actions">
+              <button
+                type="button"
+                className={`dash-btn small${autoPasteSnippets ? " active" : ""}`}
+                onClick={() => void handleToggleAutoPaste()}
+              >
+                Auto-Paste (Ctrl+V): {autoPasteSnippets ? "ON" : "OFF"}
+              </button>
+              {editingSnipId && (
+                <button type="button" className="dash-btn small" onClick={resetSnippetForm}>
+                  Cancel Edit
+                </button>
+              )}
+            </div>
+          </div>
+
+          <form className="wf-form" onSubmit={(e) => void handleSaveSnippet(e)}>
+            <div className="snip-meta-row">
+              <input
+                type="text"
+                className="dash-input"
+                value={snipTrigger}
+                onChange={(e) => setSnipTrigger(e.target.value)}
+                placeholder="Trigger (e.g. standup)"
+              />
+              <input
+                type="text"
+                className="dash-input"
+                value={snipTitle}
+                onChange={(e) => setSnipTitle(e.target.value)}
+                placeholder="Title (e.g. Daily Standup)"
+              />
+              <input
+                type="text"
+                className="dash-input"
+                value={snipTags}
+                onChange={(e) => setSnipTags(e.target.value)}
+                placeholder="Tags (optional)"
+              />
+            </div>
+            <textarea
+              rows={3}
+              className="dash-input snip-textarea"
+              value={snipBody}
+              onChange={(e) => setSnipBody(e.target.value)}
+              placeholder="Snippet body... e.g. Date: {{date}}&#10;- Yesterday: &#10;- Today: "
+            />
+            {snipBody && (
+              <div className="snip-preview-box">
+                <span className="snip-preview-label">Preview:</span>
+                <pre className="snip-preview-text">{previewSnippetPlaceholders(snipBody)}</pre>
+              </div>
+            )}
+            <div className="wf-form-actions">
+              <span className="folder-meta">Tip: typing `!{snipTrigger || "standup"}` copies &amp; pastes immediately.</span>
+              <button type="submit" className="dash-btn primary">
+                {editingSnipId ? "Update Snippet" : "Save Snippet"}
+              </button>
+            </div>
+          </form>
+
+          <div className="folder-list">
+            {snippetsList.length === 0 ? (
+              <div className="empty-folders">
+                No snippets yet. Create one above (e.g. trigger <code>standup</code>) and run it
+                with <code>!standup</code>.
+              </div>
+            ) : (
+              snippetsList.map((sn) => (
+                <div key={sn.id} className="folder-row">
+                  <div className="folder-main">
+                    <div className="folder-path">
+                      <span className="wf-trigger-badge">!{sn.trigger}</span>{" "}
+                      <span className="wf-desc-inline">{sn.title}</span>
+                    </div>
+                    <div className="folder-meta">
+                      <span>{sn.body.slice(0, 90)}</span>
+                      {sn.tags && <span className="folder-pill">{sn.tags}</span>}
+                      <span>Uses: {sn.use_count}</span>
+                    </div>
+                  </div>
+                  <div className="folder-actions">
+                    <button
+                      type="button"
+                      className="dash-btn small"
+                      onClick={() => {
+                        setEditingSnipId(sn.id);
+                        setSnipTrigger(sn.trigger);
+                        setSnipTitle(sn.title);
+                        setSnipBody(sn.body);
+                        setSnipTags(sn.tags);
+                      }}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      className="dash-btn small danger"
+                      onClick={() => void handleDeleteSnippet(sn.id)}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </section>
+      )}
+
+      {activeTab === "plugins" && (
+        <section className="watched-section">
+          <div className="section-header">
+            <div>
+              <h2 className="section-title">Local Script Plugins</h2>
+              <p className="section-desc">
+                Discovers <code>manifest.json</code> scripts under{" "}
+                <code>%LOCALAPPDATA%\com.manuu.app\plugins</code>. Untrusted plugins always require{" "}
+                <kbd>Enter</kbd> confirmation before running.
+              </p>
+            </div>
+            <div className="folder-actions">
+              <button
+                type="button"
+                className="dash-btn"
+                onClick={() => void handleOpenPluginsFolder()}
+              >
+                Open Plugins Folder
+              </button>
+              <button
+                type="button"
+                className="dash-btn primary"
+                onClick={() => void handleReloadPlugins()}
+              >
+                Reload Plugins
+              </button>
+            </div>
+          </div>
+
+          <div className="folder-list">
+            {pluginsList.length === 0 ? (
+              <div className="empty-folders">
+                No valid plugins found. Click &ldquo;Open Plugins Folder&rdquo; to inspect or add
+                manifest.json scripts.
+              </div>
+            ) : (
+              pluginsList.map((plug) => (
+                <div key={plug.id} className="folder-row">
+                  <div className="folder-main">
+                    <div className="folder-path">
+                      <span className="wf-trigger-badge">{plug.trigger}</span>{" "}
+                      <span className="wf-desc-inline">{plug.name}</span>
+                    </div>
+                    <div className="folder-meta">
+                      <span>
+                        <code>
+                          {plug.command} {plug.args.join(" ")}
+                        </code>
+                      </span>
+                      <span className="folder-pill">{plug.output_mode}</span>
+                    </div>
+                  </div>
+                  <div className="folder-actions">
+                    <button
+                      type="button"
+                      className={`dash-btn small${plug.trusted ? " active" : " danger"}`}
+                      onClick={() => void handleTogglePluginTrust(plug)}
+                    >
+                      {plug.trusted ? "Trusted" : "Untrusted (Confirm)"}
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
           </div>
         </section>
       )}

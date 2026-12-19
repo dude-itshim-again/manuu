@@ -489,7 +489,7 @@ fn spawn_detached(cmd: &mut Command) -> std::io::Result<()> {
 }
 
 /// Detects Brave (`brave.exe`), falling back to Edge (`msedge.exe`), then Chrome (`chrome.exe`).
-fn detect_chromium_browser() -> Option<PathBuf> {
+pub fn detect_chromium_browser() -> Option<PathBuf> {
     let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
     let program_files_x86 = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from);
     let local_app_data = std::env::var_os("LocalAppData").map(PathBuf::from);

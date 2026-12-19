@@ -6,25 +6,264 @@ pub mod diagnostics;
 pub mod embeddings;
 pub mod indexer;
 pub mod launcher;
+pub mod logging;
 pub mod models;
 pub mod ocr;
+pub mod plugins;
+pub mod rag;
 pub mod router;
+pub mod snippets;
+pub mod snipper;
 pub mod sysctrl;
 pub mod throttle;
+pub mod utils_cmd;
 pub mod voice;
 
 use capture::CaptureControl;
 use db::DbState;
 use embeddings::TextEmbedderCache;
 use models::ModelPaths;
+use plugins::PluginRegistry;
+use rag::RagControl;
 use router::PendingActionsState;
-use std::sync::Mutex;
+use serde::Serialize;
+use snipper::SnipperState;
+use std::sync::{Mutex, OnceLock};
 use sysctrl::LastActiveWindow;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use voice::VoiceControl;
+
+static CACHED_OCR_AVAILABLE: OnceLock<bool> = OnceLock::new();
+
+pub fn check_ocr_available_cached() -> bool {
+    *CACHED_OCR_AVAILABLE.get_or_init(|| {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        ocr::OfflineOcr::new().is_ok()
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ActiveHotkeys {
+    pub launcher_shortcut: Option<Shortcut>,
+    pub launcher_str: String,
+    pub launcher_error: Option<String>,
+    pub voice_shortcut: Option<Shortcut>,
+    pub voice_str: String,
+    pub voice_error: Option<String>,
+    pub snipper_shortcut: Option<Shortcut>,
+    pub snipper_str: String,
+    pub snipper_error: Option<String>,
+}
+
+pub struct HotkeyRegistry(pub Mutex<ActiveHotkeys>);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HotkeyStateDto {
+    pub launcher: String,
+    pub voice: String,
+    pub snipper: String,
+    pub launcher_error: Option<String>,
+    pub voice_error: Option<String>,
+    pub snipper_error: Option<String>,
+}
+
+impl From<&ActiveHotkeys> for HotkeyStateDto {
+    fn from(v: &ActiveHotkeys) -> Self {
+        Self {
+            launcher: v.launcher_str.clone(),
+            voice: v.voice_str.clone(),
+            snipper: v.snipper_str.clone(),
+            launcher_error: v.launcher_error.clone(),
+            voice_error: v.voice_error.clone(),
+            snipper_error: v.snipper_error.clone(),
+        }
+    }
+}
+
+pub fn parse_hotkey_string(raw: &str) -> Result<(Shortcut, String), String> {
+    let tokens: Vec<&str> = raw
+        .split('+')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.len() < 2 {
+        return Err("Shortcut must combine at least one modifier (Ctrl/Alt/Shift) and a key.".to_string());
+    }
+
+    let mut modifiers = Modifiers::empty();
+    let mut mod_labels: Vec<&'static str> = Vec::new();
+    let mut key_code: Option<(Code, String)> = None;
+
+    for token in tokens {
+        match token.to_lowercase().as_str() {
+            "ctrl" | "control" => {
+                if !modifiers.contains(Modifiers::CONTROL) {
+                    modifiers |= Modifiers::CONTROL;
+                    mod_labels.push("Ctrl");
+                }
+            }
+            "shift" => {
+                if !modifiers.contains(Modifiers::SHIFT) {
+                    modifiers |= Modifiers::SHIFT;
+                    mod_labels.push("Shift");
+                }
+            }
+            "alt" | "option" => {
+                if !modifiers.contains(Modifiers::ALT) {
+                    modifiers |= Modifiers::ALT;
+                    mod_labels.push("Alt");
+                }
+            }
+            "win" | "super" | "meta" | "cmd" => {
+                if !modifiers.contains(Modifiers::SUPER) {
+                    modifiers |= Modifiers::SUPER;
+                    mod_labels.push("Super");
+                }
+            }
+            other => {
+                if key_code.is_some() {
+                    return Err(format!("Multiple primary keys in shortcut '{raw}'"));
+                }
+                let parsed = parse_key_code(other)
+                    .ok_or_else(|| format!("Unsupported key '{token}' in shortcut '{raw}'"))?;
+                key_code = Some(parsed);
+            }
+        }
+    }
+
+    if modifiers.is_empty() {
+        return Err("Shortcut must include Ctrl, Alt, or Shift.".to_string());
+    }
+    let (code, key_label) =
+        key_code.ok_or_else(|| format!("Shortcut '{raw}' is missing a primary key."))?;
+
+    let mut ordered_mods = Vec::new();
+    if modifiers.contains(Modifiers::CONTROL) {
+        ordered_mods.push("Ctrl");
+    }
+    if modifiers.contains(Modifiers::ALT) {
+        ordered_mods.push("Alt");
+    }
+    if modifiers.contains(Modifiers::SHIFT) {
+        ordered_mods.push("Shift");
+    }
+    if modifiers.contains(Modifiers::SUPER) {
+        ordered_mods.push("Super");
+    }
+    ordered_mods.push(&key_label);
+
+    Ok((Shortcut::new(Some(modifiers), code), ordered_mods.join("+")))
+}
+
+fn parse_key_code(lower: &str) -> Option<(Code, String)> {
+    match lower {
+        "space" => Some((Code::Space, "Space".to_string())),
+        "enter" | "return" => Some((Code::Enter, "Enter".to_string())),
+        "tab" => Some((Code::Tab, "Tab".to_string())),
+        "backspace" => Some((Code::Backspace, "Backspace".to_string())),
+        "escape" | "esc" => Some((Code::Escape, "Escape".to_string())),
+        "backquote" | "`" => Some((Code::Backquote, "Backquote".to_string())),
+        "slash" | "/" => Some((Code::Slash, "Slash".to_string())),
+        "period" | "." => Some((Code::Period, "Period".to_string())),
+        "comma" | "," => Some((Code::Comma, "Comma".to_string())),
+        "minus" | "-" => Some((Code::Minus, "Minus".to_string())),
+        "equal" | "=" => Some((Code::Equal, "Equal".to_string())),
+        "semicolon" | ";" => Some((Code::Semicolon, "Semicolon".to_string())),
+        "a" => Some((Code::KeyA, "A".to_string())),
+        "b" => Some((Code::KeyB, "B".to_string())),
+        "c" => Some((Code::KeyC, "C".to_string())),
+        "d" => Some((Code::KeyD, "D".to_string())),
+        "e" => Some((Code::KeyE, "E".to_string())),
+        "f" => Some((Code::KeyF, "F".to_string())),
+        "g" => Some((Code::KeyG, "G".to_string())),
+        "h" => Some((Code::KeyH, "H".to_string())),
+        "i" => Some((Code::KeyI, "I".to_string())),
+        "j" => Some((Code::KeyJ, "J".to_string())),
+        "k" => Some((Code::KeyK, "K".to_string())),
+        "l" => Some((Code::KeyL, "L".to_string())),
+        "m" => Some((Code::KeyM, "M".to_string())),
+        "n" => Some((Code::KeyN, "N".to_string())),
+        "o" => Some((Code::KeyO, "O".to_string())),
+        "p" => Some((Code::KeyP, "P".to_string())),
+        "q" => Some((Code::KeyQ, "Q".to_string())),
+        "r" => Some((Code::KeyR, "R".to_string())),
+        "s" => Some((Code::KeyS, "S".to_string())),
+        "t" => Some((Code::KeyT, "T".to_string())),
+        "u" => Some((Code::KeyU, "U".to_string())),
+        "v" => Some((Code::KeyV, "V".to_string())),
+        "w" => Some((Code::KeyW, "W".to_string())),
+        "x" => Some((Code::KeyX, "X".to_string())),
+        "y" => Some((Code::KeyY, "Y".to_string())),
+        "z" => Some((Code::KeyZ, "Z".to_string())),
+        "0" | "digit0" => Some((Code::Digit0, "0".to_string())),
+        "1" | "digit1" => Some((Code::Digit1, "1".to_string())),
+        "2" | "digit2" => Some((Code::Digit2, "2".to_string())),
+        "3" | "digit3" => Some((Code::Digit3, "3".to_string())),
+        "4" | "digit4" => Some((Code::Digit4, "4".to_string())),
+        "5" | "digit5" => Some((Code::Digit5, "5".to_string())),
+        "6" | "digit6" => Some((Code::Digit6, "6".to_string())),
+        "7" | "digit7" => Some((Code::Digit7, "7".to_string())),
+        "8" | "digit8" => Some((Code::Digit8, "8".to_string())),
+        "9" | "digit9" => Some((Code::Digit9, "9".to_string())),
+        "f1" => Some((Code::F1, "F1".to_string())),
+        "f2" => Some((Code::F2, "F2".to_string())),
+        "f3" => Some((Code::F3, "F3".to_string())),
+        "f4" => Some((Code::F4, "F4".to_string())),
+        "f5" => Some((Code::F5, "F5".to_string())),
+        "f6" => Some((Code::F6, "F6".to_string())),
+        "f7" => Some((Code::F7, "F7".to_string())),
+        "f8" => Some((Code::F8, "F8".to_string())),
+        "f9" => Some((Code::F9, "F9".to_string())),
+        "f10" => Some((Code::F10, "F10".to_string())),
+        "f11" => Some((Code::F11, "F11".to_string())),
+        "f12" => Some((Code::F12, "F12".to_string())),
+        _ => None,
+    }
+}
+
+pub fn register_launcher_shortcut(app: &AppHandle, shortcut: Shortcut) -> Result<(), String> {
+    app.global_shortcut()
+        .on_shortcut(shortcut, |app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                toggle_command_bar(app);
+            }
+        })
+        .map_err(|e| format!("{e}"))
+}
+
+pub fn register_voice_shortcut(
+    app: &AppHandle,
+    shortcut: Shortcut,
+    voice_control: VoiceControl,
+) -> Result<(), String> {
+    app.global_shortcut()
+        .on_shortcut(shortcut, move |app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                show_command_bar(app);
+                voice::trigger_push_to_talk(app.clone(), voice_control.clone());
+            }
+        })
+        .map_err(|e| format!("{e}"))
+}
+
+pub fn register_snipper_shortcut(app: &AppHandle, shortcut: Shortcut) -> Result<(), String> {
+    app.global_shortcut()
+        .on_shortcut(shortcut, |app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                if let Err(err) = snipper::open_region_snipper(app) {
+                    tracing::warn!("Region OCR snipper failed: {err}");
+                }
+            }
+        })
+        .map_err(|e| format!("{e}"))
+}
 
 fn show_command_bar(app: &AppHandle) {
     app.state::<LastActiveWindow>().capture_current();
@@ -124,36 +363,75 @@ fn setup_tray(app: &AppHandle, capture_control: CaptureControl) -> tauri::Result
     builder.build(app)
 }
 
-fn register_global_hotkeys(app: &AppHandle, voice_control: VoiceControl) {
-    let command_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::Space);
+fn register_initial_hotkeys(
+    app: &AppHandle,
+    voice_control: VoiceControl,
+    launcher_pref: &str,
+    voice_pref: &str,
+    snipper_pref: &str,
+) -> ActiveHotkeys {
+    let mut state = ActiveHotkeys {
+        launcher_str: launcher_pref.to_string(),
+        voice_str: voice_pref.to_string(),
+        snipper_str: snipper_pref.to_string(),
+        ..Default::default()
+    };
 
-    if let Err(err) =
-        app.global_shortcut()
-            .on_shortcut(command_shortcut, |app, _shortcut, event| {
-                if event.state == ShortcutState::Pressed {
-                    toggle_command_bar(app);
+    match parse_hotkey_string(launcher_pref) {
+        Ok((sc, canon)) => {
+            state.launcher_str = canon.clone();
+            match register_launcher_shortcut(app, sc) {
+                Ok(()) => state.launcher_shortcut = Some(sc),
+                Err(err) => {
+                    let msg = format!("Hotkey '{canon}' unavailable: {err}");
+                    tracing::warn!("{msg}");
+                    state.launcher_error = Some(msg);
                 }
-            })
-    {
-        eprintln!(
-            "[manuu] Warning: Failed to register global hotkey Ctrl+Shift+Space (it may already be in use): {err}"
-        );
+            }
+        }
+        Err(err) => {
+            tracing::warn!("Invalid launcher hotkey '{launcher_pref}': {err}");
+            state.launcher_error = Some(err);
+        }
     }
 
-    let voice_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyV);
-    if let Err(err) =
-        app.global_shortcut()
-            .on_shortcut(voice_shortcut, move |app, _shortcut, event| {
-                if event.state == ShortcutState::Pressed {
-                    show_command_bar(app);
-                    voice::trigger_push_to_talk(app.clone(), voice_control.clone());
+    match parse_hotkey_string(voice_pref) {
+        Ok((sc, canon)) => {
+            state.voice_str = canon.clone();
+            match register_voice_shortcut(app, sc, voice_control) {
+                Ok(()) => state.voice_shortcut = Some(sc),
+                Err(err) => {
+                    let msg = format!("Voice hotkey '{canon}' unavailable: {err}");
+                    tracing::warn!("{msg}");
+                    state.voice_error = Some(msg);
                 }
-            })
-    {
-        eprintln!(
-            "[manuu] Warning: Failed to register voice hotkey Ctrl+Shift+V (it may already be in use): {err}"
-        );
+            }
+        }
+        Err(err) => {
+            tracing::warn!("Invalid voice hotkey '{voice_pref}': {err}");
+            state.voice_error = Some(err);
+        }
     }
+
+    match parse_hotkey_string(snipper_pref) {
+        Ok((sc, canon)) => {
+            state.snipper_str = canon.clone();
+            match register_snipper_shortcut(app, sc) {
+                Ok(()) => state.snipper_shortcut = Some(sc),
+                Err(err) => {
+                    let msg = format!("Snipper hotkey '{canon}' unavailable: {err}");
+                    tracing::warn!("{msg}");
+                    state.snipper_error = Some(msg);
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!("Invalid snipper hotkey '{snipper_pref}': {err}");
+            state.snipper_error = Some(err);
+        }
+    }
+
+    state
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -173,20 +451,60 @@ pub fn run() {
                 .path()
                 .app_local_data_dir()
                 .map_err(|e| format!("Failed to resolve local data directory: {e}"))?;
+            logging::init_logging(&data_dir);
+            tracing::info!("Manuu starting up (data_dir={:?})", data_dir);
+
             let db_path = data_dir.join("memory.db");
             let captures_dir = data_dir.join("captures");
 
             let conn = db::init_db(&db_path)?;
             if let Ok(pruned) = db::prune_captures_older_than_days(&conn, 30) {
                 if pruned > 0 {
-                    eprintln!("[manuu] Pruned {pruned} captures older than 30 days.");
+                    tracing::info!("Pruned {pruned} captures older than 30 days");
                 }
             }
             let _ = db::prune_clipboard_history(&conn, 7, 500);
 
+            let launcher_pref = db::get_setting(&conn, "hotkey_launcher")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "Ctrl+Shift+Space".to_string());
+            let voice_pref = db::get_setting(&conn, "hotkey_voice")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "Ctrl+Shift+V".to_string());
+            let snipper_pref = db::get_setting(&conn, "hotkey_snipper")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "Ctrl+Shift+O".to_string());
+
+            let initial_plugins = plugins::discover_plugins(&conn, &data_dir.join("plugins"));
+
             app.manage(DbState(Mutex::new(conn)));
             app.manage(PendingActionsState::default());
             app.manage(LastActiveWindow::default());
+            app.manage(RagControl::new());
+            app.manage(PluginRegistry(Mutex::new(initial_plugins)));
+            app.manage(SnipperState::default());
+
+            // Low-priority startup self-healing: clean orphaned captures & stale temp files + warm OCR availability check.
+            let reconcile_db_path = db_path.clone();
+            let reconcile_data_dir = data_dir.clone();
+            let _ = std::thread::Builder::new()
+                .name("manuu-reconcile".to_string())
+                .spawn(move || {
+                    #[cfg(windows)]
+                    unsafe {
+                        use windows::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        };
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                    let _ = check_ocr_available_cached();
+                    if let Ok(c) = db::open_wal_connection(&reconcile_db_path) {
+                        logging::reconcile_storage(&c, &reconcile_data_dir);
+                    }
+                });
 
             let model_paths = ModelPaths::from_data_dir(&data_dir);
             app.manage(TextEmbedderCache::new(
@@ -233,7 +551,14 @@ pub fn run() {
 
             clipboard::spawn_clipboard_listener(db_path);
 
-            register_global_hotkeys(app.handle(), voice_control);
+            let hotkeys = register_initial_hotkeys(
+                app.handle(),
+                voice_control,
+                &launcher_pref,
+                &voice_pref,
+                &snipper_pref,
+            );
+            app.manage(HotkeyRegistry(Mutex::new(hotkeys)));
 
             Ok(())
         })
@@ -272,6 +597,31 @@ pub fn run() {
             router::import_config_json,
             router::create_encrypted_backup,
             router::restore_encrypted_backup,
+            router::evaluate_utility,
+            router::get_hotkey_settings,
+            router::update_hotkey,
+            router::get_recent_logs,
+            router::get_setup_status,
+            router::get_llm_settings,
+            router::save_llm_settings,
+            router::check_local_llm,
+            router::ask_memory,
+            router::cancel_ask,
+            router::generate_recap,
+            router::save_markdown_file,
+            router::list_snippets,
+            router::save_snippet,
+            router::delete_snippet,
+            router::get_auto_paste_snippets,
+            router::set_auto_paste_snippets,
+            router::list_plugins,
+            router::reload_plugins,
+            router::set_plugin_trusted,
+            router::open_plugins_folder,
+            snipper::start_region_snipper,
+            snipper::get_snipper_frame,
+            snipper::cancel_snipper,
+            snipper::complete_snipper_ocr,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

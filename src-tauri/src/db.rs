@@ -31,6 +31,7 @@ pub enum SearchScope {
     ScreenOnly,
     FileOnly,
     ClipboardOnly,
+    SnippetOnly,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,6 +74,16 @@ pub struct Workflow {
     pub trigger: String,
     pub description: String,
     pub steps_json: String,
+    pub use_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnippetRecord {
+    pub id: i64,
+    pub trigger: String,
+    pub title: String,
+    pub body: String,
+    pub tags: String,
     pub use_count: i64,
 }
 
@@ -284,6 +295,46 @@ pub fn init_db(db_path: &Path) -> Result<Connection, String> {
             key   TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS snippets (
+            id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            trigger   TEXT NOT NULL UNIQUE,
+            title     TEXT NOT NULL,
+            body      TEXT NOT NULL,
+            tags      TEXT NOT NULL DEFAULT '',
+            use_count INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS snippets_fts USING fts5(
+            trigger,
+            title,
+            body,
+            tags,
+            content='snippets',
+            content_rowid='id'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS snippets_ai AFTER INSERT ON snippets BEGIN
+            INSERT INTO snippets_fts(rowid, trigger, title, body, tags)
+            VALUES (new.id, new.trigger, new.title, new.body, new.tags);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS snippets_ad AFTER DELETE ON snippets BEGIN
+            INSERT INTO snippets_fts(snippets_fts, rowid, trigger, title, body, tags)
+            VALUES ('delete', old.id, old.trigger, old.title, old.body, old.tags);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS snippets_au AFTER UPDATE ON snippets BEGIN
+            INSERT INTO snippets_fts(snippets_fts, rowid, trigger, title, body, tags)
+            VALUES ('delete', old.id, old.trigger, old.title, old.body, old.tags);
+            INSERT INTO snippets_fts(rowid, trigger, title, body, tags)
+            VALUES (new.id, new.trigger, new.title, new.body, new.tags);
+        END;
+
+        CREATE TABLE IF NOT EXISTS plugin_trust (
+            plugin_id TEXT PRIMARY KEY,
+            trusted   INTEGER NOT NULL DEFAULT 0
+        );
         ",
     )
     .map_err(|e| format!("Failed to initialize database schema: {e}"))?;
@@ -392,11 +443,23 @@ fn seed_default_workflows(conn: &Connection) -> Result<(), String> {
 }
 
 fn seed_default_settings(conn: &Connection) -> Result<(), String> {
-    conn.execute(
-        "INSERT OR IGNORE INTO settings (key, value) VALUES ('auto_throttle_enabled', 'true')",
-        [],
-    )
-    .map_err(|e| format!("Failed to seed settings: {e}"))?;
+    let defaults = [
+        ("auto_throttle_enabled", "true"),
+        ("hotkey_launcher", "Ctrl+Shift+Space"),
+        ("hotkey_voice", "Ctrl+Shift+V"),
+        ("hotkey_snipper", "Ctrl+Shift+O"),
+        ("auto_paste_snippets", "true"),
+        ("llm_base_url", "http://127.0.0.1:11434/v1"),
+        ("llm_model", "qwen2.5:3b"),
+        ("rag_max_sources", "6"),
+    ];
+    for (k, v) in defaults {
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?1, ?2)",
+            params![k, v],
+        )
+        .map_err(|e| format!("Failed to seed setting '{k}': {e}"))?;
+    }
     Ok(())
 }
 
@@ -542,6 +605,168 @@ pub fn import_watched_folder_config(
     )
     .map_err(|e| format!("Failed to import watched folder '{trimmed}': {e}"))?;
     Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActivityAppCount {
+    pub app_name: String,
+    pub capture_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActivityWindowData {
+    pub total_captures: i64,
+    pub top_apps: Vec<ActivityAppCount>,
+    pub visited_sources: Vec<String>,
+    pub indexed_files: Vec<String>,
+    pub ocr_highlights: Vec<String>,
+    pub clipboard_highlights: Vec<String>,
+}
+
+/// Aggregates captures, source URLs/paths, modified files, and clipboard snippets inside `[start_ts, end_ts]`.
+pub fn get_activity_window(
+    conn: &Connection,
+    start_ts: &str,
+    end_ts: &str,
+) -> Result<ActivityWindowData, String> {
+    let total_captures: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM captures WHERE captured_at >= ?1 AND captured_at <= ?2",
+            params![start_ts, end_ts],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let mut top_apps = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT app_name, COUNT(*) AS cnt
+         FROM captures
+         WHERE captured_at >= ?1 AND captured_at <= ?2
+         GROUP BY app_name
+         ORDER BY cnt DESC
+         LIMIT 10",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![start_ts, end_ts], |r| {
+            Ok(ActivityAppCount {
+                app_name: r.get(0)?,
+                capture_count: r.get(1)?,
+            })
+        }) {
+            for item in rows.flatten() {
+                top_apps.push(item);
+            }
+        }
+    }
+
+    let mut visited_sources = Vec::new();
+    let mut seen_sources = std::collections::HashSet::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT COALESCE(NULLIF(TRIM(source_path), ''), window_title) AS src
+         FROM captures
+         WHERE captured_at >= ?1 AND captured_at <= ?2
+         ORDER BY captured_at DESC
+         LIMIT 120",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![start_ts, end_ts], |r| r.get::<_, String>(0)) {
+            for src in rows.flatten() {
+                let clean = src.trim().to_string();
+                if !clean.is_empty() && seen_sources.insert(clean.to_lowercase()) {
+                    visited_sources.push(clean);
+                    if visited_sources.len() >= 25 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut indexed_files = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT file_path
+         FROM indexed_files
+         WHERE modified_at >= ?1 AND modified_at <= ?2
+         ORDER BY modified_at DESC
+         LIMIT 20",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![start_ts, end_ts], |r| r.get::<_, String>(0)) {
+            for path in rows.flatten() {
+                indexed_files.push(path);
+            }
+        }
+    }
+
+    let mut ocr_highlights = Vec::new();
+    let mut seen_ocr = std::collections::HashSet::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT captured_at, app_name, window_title, COALESCE(ocr_text, '')
+         FROM captures
+         WHERE captured_at >= ?1 AND captured_at <= ?2
+           AND LENGTH(TRIM(COALESCE(ocr_text, ''))) > 12
+         ORDER BY captured_at DESC
+         LIMIT 60",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![start_ts, end_ts], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        }) {
+            for (ts, app, title, ocr) in rows.flatten() {
+                let compact: String = ocr
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(220)
+                    .collect();
+                let dedup_key: String = compact.chars().take(60).collect();
+                if !compact.is_empty() && seen_ocr.insert(dedup_key.to_lowercase()) {
+                    let time_short: String = ts.chars().take(19).collect();
+                    ocr_highlights.push(format!("[{time_short} | {app} | {title}] {compact}"));
+                    if ocr_highlights.len() >= 18 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut clipboard_highlights = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT app_name, content_text
+         FROM clipboard_history
+         WHERE copied_at >= ?1 AND copied_at <= ?2
+         ORDER BY copied_at DESC
+         LIMIT 12",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![start_ts, end_ts], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (app, text) in rows.flatten() {
+                let compact: String = text
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(140)
+                    .collect();
+                if !compact.is_empty() {
+                    clipboard_highlights.push(format!("[{app}] {compact}"));
+                }
+            }
+        }
+    }
+
+    Ok(ActivityWindowData {
+        total_captures,
+        top_apps,
+        visited_sources,
+        indexed_files,
+        ocr_highlights,
+        clipboard_highlights,
+    })
 }
 
 pub fn load_privacy_rules(conn: &Connection) -> Result<Vec<PrivacyRule>, String> {
@@ -1391,6 +1616,323 @@ pub fn wipe_all_memory(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+// =============================================================================
+// Stage 11: Smart Snippets & Plugin Trust
+// =============================================================================
+
+pub fn is_auto_paste_snippets_enabled(conn: &Connection) -> bool {
+    get_setting(conn, "auto_paste_snippets")
+        .ok()
+        .flatten()
+        .map(|v| v != "false" && v != "0")
+        .unwrap_or(true)
+}
+
+pub fn list_snippets(conn: &Connection) -> Result<Vec<SnippetRecord>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, trigger, title, body, tags, use_count
+             FROM snippets
+             ORDER BY use_count DESC, trigger ASC",
+        )
+        .map_err(|e| format!("Failed to prepare snippets query: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(SnippetRecord {
+                id: row.get(0)?,
+                trigger: row.get(1)?,
+                title: row.get(2)?,
+                body: row.get(3)?,
+                tags: row.get(4)?,
+                use_count: row.get(5)?,
+            })
+        })
+        .map_err(|e| format!("Failed to query snippets: {e}"))?;
+
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(|e| format!("Failed to read snippet row: {e}"))?);
+    }
+    Ok(out)
+}
+
+pub fn find_snippet_by_trigger(
+    conn: &Connection,
+    trigger: &str,
+) -> Result<Option<SnippetRecord>, String> {
+    let clean = trigger.trim().trim_start_matches('!').to_lowercase();
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT id, trigger, title, body, tags, use_count
+         FROM snippets
+         WHERE LOWER(trigger) = ?1
+         LIMIT 1",
+        params![clean],
+        |row| {
+            Ok(SnippetRecord {
+                id: row.get(0)?,
+                trigger: row.get(1)?,
+                title: row.get(2)?,
+                body: row.get(3)?,
+                tags: row.get(4)?,
+                use_count: row.get(5)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| format!("Failed to lookup snippet '{clean}': {e}"))
+}
+
+pub fn query_snippet_suggestions(
+    conn: &Connection,
+    prefix: &str,
+) -> Result<Vec<SnippetRecord>, String> {
+    let clean = prefix.trim().trim_start_matches('!').to_lowercase();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pattern = format!("{clean}%");
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, trigger, title, body, tags, use_count
+             FROM snippets
+             WHERE LOWER(trigger) LIKE ?1
+             ORDER BY use_count DESC, LENGTH(trigger) ASC
+             LIMIT 5",
+        )
+        .map_err(|e| format!("Failed to prepare snippet suggestions: {e}"))?;
+    let rows = stmt
+        .query_map(params![pattern], |row| {
+            Ok(SnippetRecord {
+                id: row.get(0)?,
+                trigger: row.get(1)?,
+                title: row.get(2)?,
+                body: row.get(3)?,
+                tags: row.get(4)?,
+                use_count: row.get(5)?,
+            })
+        })
+        .map_err(|e| format!("Failed to query snippet suggestions: {e}"))?;
+
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("Failed to read snippet suggestion: {e}"))?);
+    }
+    Ok(out)
+}
+
+pub fn upsert_snippet(
+    conn: &Connection,
+    id: Option<i64>,
+    trigger: &str,
+    title: &str,
+    body: &str,
+    tags: &str,
+) -> Result<SnippetRecord, String> {
+    let clean_trigger = trigger.trim().trim_start_matches('!').to_lowercase();
+    if clean_trigger.is_empty() || clean_trigger.contains(char::is_whitespace) {
+        return Err("Snippet trigger must be a single non-empty keyword (no spaces).".to_string());
+    }
+    if body.is_empty() {
+        return Err("Snippet body cannot be empty.".to_string());
+    }
+    let clean_title = if title.trim().is_empty() {
+        clean_trigger.clone()
+    } else {
+        title.trim().to_string()
+    };
+
+    match id {
+        Some(existing_id) => {
+            conn.execute(
+                "UPDATE snippets SET trigger = ?1, title = ?2, body = ?3, tags = ?4 WHERE id = ?5",
+                params![clean_trigger, clean_title, body, tags.trim(), existing_id],
+            )
+            .map_err(|e| format!("Failed to update snippet '{clean_trigger}': {e}"))?;
+            conn.query_row(
+                "SELECT id, trigger, title, body, tags, use_count FROM snippets WHERE id = ?1",
+                params![existing_id],
+                |row| {
+                    Ok(SnippetRecord {
+                        id: row.get(0)?,
+                        trigger: row.get(1)?,
+                        title: row.get(2)?,
+                        body: row.get(3)?,
+                        tags: row.get(4)?,
+                        use_count: row.get(5)?,
+                    })
+                },
+            )
+            .map_err(|e| format!("Failed to reload updated snippet: {e}"))
+        }
+        None => {
+            conn.execute(
+                "INSERT INTO snippets (trigger, title, body, tags)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(trigger) DO UPDATE SET
+                    title = excluded.title,
+                    body  = excluded.body,
+                    tags  = excluded.tags",
+                params![clean_trigger, clean_title, body, tags.trim()],
+            )
+            .map_err(|e| format!("Failed to save snippet '{clean_trigger}': {e}"))?;
+
+            find_snippet_by_trigger(conn, &clean_trigger)?
+                .ok_or_else(|| "Snippet was saved but could not be reloaded.".to_string())
+        }
+    }
+}
+
+pub fn delete_snippet(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute("DELETE FROM snippets WHERE id = ?1", params![id])
+        .map_err(|e| format!("Failed to delete snippet {id}: {e}"))?;
+    Ok(())
+}
+
+pub fn increment_snippet_use_count(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute(
+        "UPDATE snippets SET use_count = use_count + 1 WHERE id = ?1",
+        params![id],
+    )
+    .map_err(|e| format!("Failed to increment snippet {id} use_count: {e}"))?;
+    Ok(())
+}
+
+pub fn search_snippets_fts(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<MemorySearchHit>, String> {
+    let clamped = limit.clamp(1, 50) as i64;
+    if query.trim().is_empty() {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, trigger, title, body, tags
+                 FROM snippets
+                 ORDER BY use_count DESC, id DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("Failed to prepare recent snippets query: {e}"))?;
+        let rows = stmt
+            .query_map(params![clamped], |row| {
+                let trigger: String = row.get(1)?;
+                let title: String = row.get(2)?;
+                let body: String = row.get(3)?;
+                let preview: String = body.chars().take(160).collect();
+                Ok(MemorySearchHit {
+                    id: row.get(0)?,
+                    result_kind: "snippet".to_string(),
+                    captured_at: String::new(),
+                    app_name: format!("!{trigger}"),
+                    window_title: title,
+                    source_path: Some(trigger),
+                    image_path: String::new(),
+                    file_path: None,
+                    file_type: None,
+                    page_number: None,
+                    ocr_text: body,
+                    snippet: preview,
+                    match_source: "snippet".to_string(),
+                    score: 1.0,
+                })
+            })
+            .map_err(|e| format!("Failed to query snippets: {e}"))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| format!("Failed to read snippet row: {e}"))?);
+        }
+        return Ok(out);
+    }
+
+    let Some(fts_query) = build_fts_query(query) else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT
+                s.id,
+                s.trigger,
+                s.title,
+                s.body,
+                snippet(snippets_fts, -1, char(0xE000), char(0xE001), '...', 20)
+             FROM snippets_fts
+             JOIN snippets s ON s.id = snippets_fts.rowid
+             WHERE snippets_fts MATCH ?1
+             ORDER BY bm25(snippets_fts) ASC, s.use_count DESC
+             LIMIT ?2",
+        )
+        .map_err(|e| format!("Failed to prepare snippets FTS5 query: {e}"))?;
+
+    let rows = stmt
+        .query_map(params![fts_query, clamped], |row| {
+            let trigger: String = row.get(1)?;
+            let title: String = row.get(2)?;
+            let body: String = row.get(3)?;
+            let snippet_txt: String = row.get(4)?;
+            Ok(MemorySearchHit {
+                id: row.get(0)?,
+                result_kind: "snippet".to_string(),
+                captured_at: String::new(),
+                app_name: format!("!{trigger}"),
+                window_title: title,
+                source_path: Some(trigger),
+                image_path: String::new(),
+                file_path: None,
+                file_type: None,
+                page_number: None,
+                ocr_text: body,
+                snippet: snippet_txt,
+                match_source: "snippet".to_string(),
+                score: 1.0,
+            })
+        })
+        .map_err(|e| format!("Failed to execute snippets FTS5 query: {e}"))?;
+
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(|e| format!("Failed to read snippet FTS hit: {e}"))?);
+    }
+    Ok(out)
+}
+
+pub fn list_plugin_trust(conn: &Connection) -> Result<HashMap<String, bool>, String> {
+    let mut stmt = conn
+        .prepare("SELECT plugin_id, trusted FROM plugin_trust")
+        .map_err(|e| format!("Failed to prepare plugin_trust query: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0)))
+        .map_err(|e| format!("Failed to query plugin_trust: {e}"))?;
+    let mut map = HashMap::new();
+    for r in rows {
+        let (id, trusted) = r.map_err(|e| format!("Failed to read plugin_trust row: {e}"))?;
+        map.insert(id, trusted);
+    }
+    Ok(map)
+}
+
+pub fn set_plugin_trust(conn: &Connection, plugin_id: &str, trusted: bool) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO plugin_trust (plugin_id, trusted) VALUES (?1, ?2)
+         ON CONFLICT(plugin_id) DO UPDATE SET trusted = excluded.trusted",
+        params![plugin_id.trim(), if trusted { 1 } else { 0 }],
+    )
+    .map_err(|e| format!("Failed to set trust for plugin '{plugin_id}': {e}"))?;
+    Ok(())
+}
+
+pub fn is_plugin_trusted(conn: &Connection, plugin_id: &str) -> bool {
+    conn.query_row(
+        "SELECT trusted FROM plugin_trust WHERE plugin_id = ?1",
+        params![plugin_id.trim()],
+        |r| r.get::<_, i64>(0),
+    )
+    .ok()
+    .map(|v| v != 0)
+    .unwrap_or(false)
+}
+
 pub fn list_recent_clipboard(conn: &Connection, limit: usize) -> Result<Vec<MemorySearchHit>, String> {
     let clamped = limit.clamp(1, 50) as i64;
     let mut stmt = conn
@@ -1852,6 +2394,9 @@ pub fn search_unified_hybrid(
             return list_recent_clipboard(conn, limit);
         }
         return search_clipboard_fts(conn, query, limit);
+    }
+    if scope == SearchScope::SnippetOnly {
+        return search_snippets_fts(conn, query, limit);
     }
 
     const RRF_K: f64 = 60.0;

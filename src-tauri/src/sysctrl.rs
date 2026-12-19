@@ -362,6 +362,61 @@ fn send_media_key(vk: u16) -> Result<(), String> {
     }
 }
 
+/// Restores focus to the previous active window and sends `Ctrl+V` via Win32 `SendInput`.
+#[cfg(windows)]
+pub fn restore_focus_and_paste(last_hwnd: Option<isize>) -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+        VIRTUAL_KEY, VK_CONTROL,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    const VK_V: u16 = 0x56;
+
+    let Some(hwnd) = resolve_target_hwnd(last_hwnd) else {
+        return Err("No target window available for snippet paste".to_string());
+    };
+
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+
+    // Give the command bar a moment to hide and the target window to accept focus.
+    std::thread::sleep(std::time::Duration::from_millis(85));
+
+    let make_key = |vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+
+    let inputs = [
+        make_key(VK_CONTROL, KEYBD_EVENT_FLAGS(0)),
+        make_key(VIRTUAL_KEY(VK_V), KEYBD_EVENT_FLAGS(0)),
+        make_key(VIRTUAL_KEY(VK_V), KEYEVENTF_KEYUP),
+        make_key(VK_CONTROL, KEYEVENTF_KEYUP),
+    ];
+
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent != inputs.len() as u32 {
+        Err("Failed to send Ctrl+V paste input".to_string())
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 fn lock_workstation() -> Result<(), String> {
     use windows::Win32::System::Shutdown::LockWorkStation;
@@ -449,4 +504,9 @@ fn restart_system() -> Result<(), String> {
 #[cfg(not(windows))]
 fn shutdown_system() -> Result<(), String> {
     Err("Shutdown is only supported on Windows".to_string())
+}
+
+#[cfg(not(windows))]
+pub fn restore_focus_and_paste(_last_hwnd: Option<isize>) -> Result<(), String> {
+    Err("Auto-paste is only supported on Windows".to_string())
 }

@@ -306,3 +306,58 @@ pub fn set_clipboard_text(text: &str) -> Result<(), String> {
 pub fn set_clipboard_text(_text: &str) -> Result<(), String> {
     Err("Clipboard control is only supported on Windows".to_string())
 }
+
+#[cfg(windows)]
+pub fn get_clipboard_text() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
+            return None;
+        }
+        let mut opened = false;
+        for _ in 0..4 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        if !opened {
+            return None;
+        }
+
+        let result = (|| -> Option<String> {
+            let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let hglobal = HGLOBAL(handle.0);
+            let byte_len = GlobalSize(hglobal);
+            if byte_len == 0 || byte_len > MAX_CLIPBOARD_BYTES * 2 {
+                return None;
+            }
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let max_u16 = byte_len / 2;
+            let slice = std::slice::from_raw_parts(ptr, max_u16);
+            let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(max_u16);
+            let text = String::from_utf16_lossy(&slice[..nul_pos]);
+            let _ = GlobalUnlock(hglobal);
+            Some(text)
+        })();
+
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+#[cfg(not(windows))]
+pub fn get_clipboard_text() -> Option<String> {
+    None
+}
