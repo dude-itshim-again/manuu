@@ -30,6 +30,7 @@ pub enum SearchScope {
     Unified,
     ScreenOnly,
     FileOnly,
+    ClipboardOnly,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,12 +68,23 @@ pub struct UnembeddedFileChunk {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Workflow {
+    pub id: i64,
+    pub trigger: String,
+    pub description: String,
+    pub steps_json: String,
+    pub use_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexStats {
     pub captures_count: i64,
     pub captures_embedded_count: i64,
     pub indexed_files_count: i64,
     pub file_chunks_count: i64,
     pub file_chunks_embedded_count: i64,
+    pub clipboard_count: i64,
+    pub workflows_count: i64,
     pub models_ready: bool,
 }
 
@@ -225,12 +237,61 @@ pub fn init_db(db_path: &Path) -> Result<Connection, String> {
             chunk_id INTEGER PRIMARY KEY,
             embedding float[512] distance_metric=cosine
         );
+
+        CREATE TABLE IF NOT EXISTS workflows (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            trigger     TEXT NOT NULL UNIQUE,
+            description TEXT NOT NULL,
+            steps_json  TEXT NOT NULL,
+            use_count   INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS clipboard_history (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            copied_at    TEXT NOT NULL,
+            app_name     TEXT NOT NULL,
+            content_text TEXT NOT NULL,
+            pinned       INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_clipboard_copied_at ON clipboard_history(copied_at DESC);
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS clipboard_fts USING fts5(
+            app_name,
+            content_text,
+            content='clipboard_history',
+            content_rowid='id'
+        );
+
+        CREATE TRIGGER IF NOT EXISTS clipboard_ai AFTER INSERT ON clipboard_history BEGIN
+            INSERT INTO clipboard_fts(rowid, app_name, content_text)
+            VALUES (new.id, new.app_name, new.content_text);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS clipboard_ad AFTER DELETE ON clipboard_history BEGIN
+            INSERT INTO clipboard_fts(clipboard_fts, rowid, app_name, content_text)
+            VALUES ('delete', old.id, old.app_name, old.content_text);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS clipboard_au AFTER UPDATE ON clipboard_history BEGIN
+            INSERT INTO clipboard_fts(clipboard_fts, rowid, app_name, content_text)
+            VALUES ('delete', old.id, old.app_name, old.content_text);
+            INSERT INTO clipboard_fts(rowid, app_name, content_text)
+            VALUES (new.id, new.app_name, new.content_text);
+        END;
+
+        CREATE TABLE IF NOT EXISTS settings (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
         ",
     )
     .map_err(|e| format!("Failed to initialize database schema: {e}"))?;
 
     seed_default_aliases(&conn)?;
     seed_default_privacy_rules(&conn)?;
+    seed_default_workflows(&conn)?;
+    seed_default_settings(&conn)?;
     Ok(conn)
 }
 
@@ -293,6 +354,193 @@ fn seed_default_privacy_rules(conn: &Connection) -> Result<(), String> {
         .map_err(|e| format!("Failed to seed privacy rule '{pattern}': {e}"))?;
     }
 
+    Ok(())
+}
+
+fn seed_default_workflows(conn: &Connection) -> Result<(), String> {
+    let existing_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM workflows", [], |row| row.get(0))
+        .map_err(|e| format!("Failed to check workflows seed state: {e}"))?;
+
+    if existing_count > 0 {
+        return Ok(());
+    }
+
+    let defaults = [
+        (
+            "dev mode",
+            "Open GitHub, launch VS Code, and set volume to 35%",
+            r#"[{"type":"web_app","target":"https://github.com","hint":"GitHub"},{"type":"exe","target":"code","hint":"Visual Studio Code"},{"type":"sys","action":"volume","value":35}]"#,
+        ),
+        (
+            "focus mode",
+            "Mute audio, open ChatGPT, and snap window left",
+            r#"[{"type":"sys","action":"mute"},{"type":"web_app","target":"https://chatgpt.com","hint":"ChatGPT"},{"type":"sys","action":"snap_left"}]"#,
+        ),
+    ];
+
+    for (trigger, description, steps_json) in defaults {
+        conn.execute(
+            "INSERT OR IGNORE INTO workflows (trigger, description, steps_json)
+             VALUES (?1, ?2, ?3)",
+            params![trigger, description, steps_json],
+        )
+        .map_err(|e| format!("Failed to seed workflow '{trigger}': {e}"))?;
+    }
+
+    Ok(())
+}
+
+fn seed_default_settings(conn: &Connection) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR IGNORE INTO settings (key, value) VALUES ('auto_throttle_enabled', 'true')",
+        [],
+    )
+    .map_err(|e| format!("Failed to seed settings: {e}"))?;
+    Ok(())
+}
+
+pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| format!("Failed to read setting '{key}': {e}"))
+}
+
+pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .map_err(|e| format!("Failed to save setting '{key}': {e}"))?;
+    Ok(())
+}
+
+pub fn list_settings(conn: &Connection) -> Result<HashMap<String, String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT key, value FROM settings ORDER BY key ASC")
+        .map_err(|e| format!("Failed to prepare settings query: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .map_err(|e| format!("Failed to query settings: {e}"))?;
+
+    let mut map = HashMap::new();
+    for item in rows {
+        let (k, v) = item.map_err(|e| format!("Failed to read setting row: {e}"))?;
+        map.insert(k, v);
+    }
+    Ok(map)
+}
+
+pub fn is_auto_throttle_enabled(conn: &Connection) -> bool {
+    get_setting(conn, "auto_throttle_enabled")
+        .ok()
+        .flatten()
+        .map(|v| v != "false" && v != "0")
+        .unwrap_or(true)
+}
+
+pub fn list_app_aliases(conn: &Connection) -> Result<Vec<AppAlias>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, trigger, launch_type, target, window_hint, use_count
+             FROM app_aliases
+             ORDER BY trigger ASC",
+        )
+        .map_err(|e| format!("Failed to prepare app_aliases query: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(AppAlias {
+                id: row.get(0)?,
+                trigger: row.get(1)?,
+                launch_type: row.get(2)?,
+                target: row.get(3)?,
+                window_hint: row.get(4)?,
+                use_count: row.get(5)?,
+            })
+        })
+        .map_err(|e| format!("Failed to query app_aliases: {e}"))?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| format!("Failed to read app_alias row: {e}"))?);
+    }
+    Ok(out)
+}
+
+pub fn upsert_app_alias_full(
+    conn: &Connection,
+    trigger: &str,
+    launch_type: &str,
+    target: &str,
+    window_hint: &str,
+    use_count: i64,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO app_aliases (trigger, launch_type, target, window_hint, use_count)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(trigger) DO UPDATE SET
+            launch_type = excluded.launch_type,
+            target      = excluded.target,
+            window_hint = excluded.window_hint,
+            use_count   = MAX(app_aliases.use_count, excluded.use_count)",
+        params![trigger.trim().to_lowercase(), launch_type, target, window_hint, use_count],
+    )
+    .map_err(|e| format!("Failed to upsert app_alias '{trigger}': {e}"))?;
+    Ok(())
+}
+
+pub fn upsert_privacy_rule(conn: &Connection, rule_type: &str, pattern: &str) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO privacy_rules (rule_type, pattern)
+         VALUES (?1, ?2)
+         ON CONFLICT(pattern) DO UPDATE SET rule_type = excluded.rule_type",
+        params![rule_type, pattern],
+    )
+    .map_err(|e| format!("Failed to upsert privacy_rule '{pattern}': {e}"))?;
+    Ok(())
+}
+
+pub fn upsert_workflow_by_trigger(
+    conn: &Connection,
+    trigger: &str,
+    description: &str,
+    steps_json: &str,
+    use_count: i64,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO workflows (trigger, description, steps_json, use_count)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(trigger) DO UPDATE SET
+            description = excluded.description,
+            steps_json  = excluded.steps_json,
+            use_count   = MAX(workflows.use_count, excluded.use_count)",
+        params![trigger.trim().to_lowercase(), description, steps_json, use_count],
+    )
+    .map_err(|e| format!("Failed to upsert workflow '{trigger}': {e}"))?;
+    Ok(())
+}
+
+pub fn import_watched_folder_config(
+    conn: &Connection,
+    folder_path: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    let trimmed = folder_path.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO watched_folders (folder_path, enabled)
+         VALUES (?1, ?2)
+         ON CONFLICT(folder_path) DO UPDATE SET enabled = excluded.enabled",
+        params![trimmed, if enabled { 1 } else { 0 }],
+    )
+    .map_err(|e| format!("Failed to import watched folder '{trimmed}': {e}"))?;
     Ok(())
 }
 
@@ -883,6 +1131,12 @@ pub fn get_index_stats(conn: &Connection, models_ready: bool) -> Result<IndexSta
             |r| r.get(0),
         )
         .unwrap_or(0);
+    let clipboard_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM clipboard_history", [], |r| r.get(0))
+        .unwrap_or(0);
+    let workflows_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM workflows", [], |r| r.get(0))
+        .unwrap_or(0);
 
     Ok(IndexStats {
         captures_count,
@@ -890,8 +1144,349 @@ pub fn get_index_stats(conn: &Connection, models_ready: bool) -> Result<IndexSta
         indexed_files_count,
         file_chunks_count,
         file_chunks_embedded_count,
+        clipboard_count,
+        workflows_count,
         models_ready,
     })
+}
+
+// =============================================================================
+// Stage 7: Workflows & Privacy-Aware Clipboard History
+// =============================================================================
+
+pub fn list_workflows(conn: &Connection) -> Result<Vec<Workflow>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, trigger, description, steps_json, use_count
+             FROM workflows
+             ORDER BY use_count DESC, trigger ASC",
+        )
+        .map_err(|e| format!("Failed to prepare workflows query: {e}"))?;
+
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(Workflow {
+                id: row.get(0)?,
+                trigger: row.get(1)?,
+                description: row.get(2)?,
+                steps_json: row.get(3)?,
+                use_count: row.get(4)?,
+            })
+        })
+        .map_err(|e| format!("Failed to query workflows: {e}"))?;
+
+    let mut items = Vec::new();
+    for item in rows {
+        items.push(item.map_err(|e| format!("Failed to read workflow row: {e}"))?);
+    }
+    Ok(items)
+}
+
+pub fn find_workflow_by_trigger(conn: &Connection, trigger: &str) -> Result<Option<Workflow>, String> {
+    conn.query_row(
+        "SELECT id, trigger, description, steps_json, use_count
+         FROM workflows
+         WHERE LOWER(trigger) = LOWER(?1)
+         LIMIT 1",
+        params![trigger],
+        |row| {
+            Ok(Workflow {
+                id: row.get(0)?,
+                trigger: row.get(1)?,
+                description: row.get(2)?,
+                steps_json: row.get(3)?,
+                use_count: row.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| format!("Failed to query workflow '{trigger}': {e}"))
+}
+
+pub fn query_workflow_suggestions(conn: &Connection, prefix: &str) -> Result<Vec<Workflow>, String> {
+    let clean = prefix.trim();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prefix_pat = format!("{clean}%");
+    let contains_pat = format!("%{clean}%");
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, trigger, description, steps_json, use_count
+             FROM workflows
+             WHERE LOWER(trigger) LIKE LOWER(?1)
+                OR LOWER(description) LIKE LOWER(?2)
+             ORDER BY
+                CASE WHEN LOWER(trigger) = LOWER(?3) THEN 0
+                     WHEN LOWER(trigger) LIKE LOWER(?1) THEN 1
+                     ELSE 2 END,
+                use_count DESC,
+                trigger ASC
+             LIMIT 4",
+        )
+        .map_err(|e| format!("Failed to prepare workflow suggestions query: {e}"))?;
+
+    let rows = stmt
+        .query_map(params![prefix_pat, contains_pat, clean], |row| {
+            Ok(Workflow {
+                id: row.get(0)?,
+                trigger: row.get(1)?,
+                description: row.get(2)?,
+                steps_json: row.get(3)?,
+                use_count: row.get(4)?,
+            })
+        })
+        .map_err(|e| format!("Failed to query workflow suggestions: {e}"))?;
+
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("Failed to read workflow suggestion: {e}"))?);
+    }
+    Ok(out)
+}
+
+pub fn upsert_workflow(
+    conn: &Connection,
+    id: Option<i64>,
+    trigger: &str,
+    description: &str,
+    steps_json: &str,
+) -> Result<Workflow, String> {
+    let trigger = trigger.trim().to_lowercase();
+    let description = description.trim().to_string();
+    if trigger.is_empty() {
+        return Err("Workflow trigger cannot be empty".to_string());
+    }
+
+    if let Some(existing_id) = id {
+        conn.execute(
+            "UPDATE workflows SET trigger = ?1, description = ?2, steps_json = ?3 WHERE id = ?4",
+            params![trigger, description, steps_json, existing_id],
+        )
+        .map_err(|e| format!("Failed to update workflow '{trigger}': {e}"))?;
+    } else {
+        conn.execute(
+            "INSERT INTO workflows (trigger, description, steps_json)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(trigger) DO UPDATE SET
+               description = excluded.description,
+               steps_json = excluded.steps_json",
+            params![trigger, description, steps_json],
+        )
+        .map_err(|e| format!("Failed to save workflow '{trigger}': {e}"))?;
+    }
+
+    find_workflow_by_trigger(conn, &trigger)?
+        .ok_or_else(|| "Saved workflow could not be reloaded".to_string())
+}
+
+pub fn delete_workflow(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute("DELETE FROM workflows WHERE id = ?1", params![id])
+        .map_err(|e| format!("Failed to delete workflow {id}: {e}"))?;
+    Ok(())
+}
+
+pub fn increment_workflow_use_count(conn: &Connection, id: i64) -> Result<(), String> {
+    conn.execute(
+        "UPDATE workflows SET use_count = use_count + 1 WHERE id = ?1",
+        params![id],
+    )
+    .map_err(|e| format!("Failed to update workflow use_count: {e}"))?;
+    Ok(())
+}
+
+pub fn get_latest_clipboard_text(conn: &Connection) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT content_text FROM clipboard_history ORDER BY id DESC LIMIT 1",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| format!("Failed to fetch latest clipboard entry: {e}"))
+}
+
+pub fn insert_clipboard_entry(
+    conn: &Connection,
+    copied_at: &str,
+    app_name: &str,
+    content_text: &str,
+) -> Result<i64, String> {
+    conn.execute(
+        "INSERT INTO clipboard_history (copied_at, app_name, content_text)
+         VALUES (?1, ?2, ?3)",
+        params![copied_at, app_name, content_text],
+    )
+    .map_err(|e| format!("Failed to insert clipboard_history row: {e}"))?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn prune_clipboard_history(
+    conn: &Connection,
+    max_days: i64,
+    max_rows: usize,
+) -> Result<usize, String> {
+    let cutoff = (Utc::now() - Duration::days(max_days.max(1))).to_rfc3339();
+    let expired = conn
+        .execute(
+            "DELETE FROM clipboard_history WHERE pinned = 0 AND copied_at < ?1",
+            params![cutoff],
+        )
+        .map_err(|e| format!("Failed to prune expired clipboard entries: {e}"))?;
+
+    let unpinned_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM clipboard_history WHERE pinned = 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let keep = max_rows as i64;
+    let overflow = if unpinned_count > keep {
+        conn.execute(
+            "DELETE FROM clipboard_history
+             WHERE id IN (
+                 SELECT id FROM clipboard_history
+                 WHERE pinned = 0
+                 ORDER BY id ASC
+                 LIMIT ?1
+             )",
+            params![unpinned_count - keep],
+        )
+        .map_err(|e| format!("Failed to prune excess clipboard entries: {e}"))?
+    } else {
+        0
+    };
+
+    Ok(expired + overflow)
+}
+
+pub fn clear_clipboard_history(conn: &Connection, include_pinned: bool) -> Result<usize, String> {
+    let sql = if include_pinned {
+        "DELETE FROM clipboard_history"
+    } else {
+        "DELETE FROM clipboard_history WHERE pinned = 0"
+    };
+    conn.execute(sql, [])
+        .map_err(|e| format!("Failed to clear clipboard history: {e}"))
+}
+
+pub fn wipe_all_memory(conn: &Connection) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("SELECT id, image_path FROM captures")
+        .map_err(|e| format!("Failed to query captures for wipe: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| format!("Failed to collect captures for wipe: {e}"))?;
+    let mut targets = Vec::new();
+    for r in rows {
+        targets.push(r.map_err(|e| format!("Failed to read capture target: {e}"))?);
+    }
+    drop(stmt);
+
+    let _ = delete_capture_targets(conn, targets)?;
+    let _ = clear_clipboard_history(conn, false)?;
+    Ok(())
+}
+
+pub fn list_recent_clipboard(conn: &Connection, limit: usize) -> Result<Vec<MemorySearchHit>, String> {
+    let clamped = limit.clamp(1, 50) as i64;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, copied_at, app_name, content_text
+             FROM clipboard_history
+             ORDER BY pinned DESC, id DESC
+             LIMIT ?1",
+        )
+        .map_err(|e| format!("Failed to prepare recent clipboard query: {e}"))?;
+
+    let rows = stmt
+        .query_map(params![clamped], |row| {
+            let content_text: String = row.get(3)?;
+            let preview: String = content_text.chars().take(160).collect();
+            let title_preview: String = content_text.lines().next().unwrap_or("").chars().take(60).collect();
+            Ok(MemorySearchHit {
+                id: row.get(0)?,
+                result_kind: "clip".to_string(),
+                captured_at: row.get(1)?,
+                app_name: row.get(2)?,
+                window_title: title_preview,
+                source_path: None,
+                image_path: String::new(),
+                file_path: None,
+                file_type: None,
+                page_number: None,
+                ocr_text: content_text,
+                snippet: preview,
+                match_source: "clip".to_string(),
+                score: 1.0,
+            })
+        })
+        .map_err(|e| format!("Failed to query recent clipboard: {e}"))?;
+
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| format!("Failed to read clipboard row: {e}"))?);
+    }
+    Ok(out)
+}
+
+pub fn search_clipboard_fts(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<MemorySearchHit>, String> {
+    let Some(fts_query) = build_fts_query(query) else {
+        return Ok(Vec::new());
+    };
+    let clamped = limit.clamp(1, 50) as i64;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT
+                ch.id,
+                ch.copied_at,
+                ch.app_name,
+                ch.content_text,
+                snippet(clipboard_fts, -1, char(0xE000), char(0xE001), '...', 20)
+             FROM clipboard_fts
+             JOIN clipboard_history ch ON ch.id = clipboard_fts.rowid
+             WHERE clipboard_fts MATCH ?1
+             ORDER BY bm25(clipboard_fts) ASC, ch.id DESC
+             LIMIT ?2",
+        )
+        .map_err(|e| format!("Failed to prepare clipboard FTS5 query: {e}"))?;
+
+    let rows = stmt
+        .query_map(params![fts_query, clamped], |row| {
+            let content_text: String = row.get(3)?;
+            let title_preview: String = content_text.lines().next().unwrap_or("").chars().take(60).collect();
+            Ok(MemorySearchHit {
+                id: row.get(0)?,
+                result_kind: "clip".to_string(),
+                captured_at: row.get(1)?,
+                app_name: row.get(2)?,
+                window_title: title_preview,
+                source_path: None,
+                image_path: String::new(),
+                file_path: None,
+                file_type: None,
+                page_number: None,
+                ocr_text: content_text,
+                snippet: row.get(4)?,
+                match_source: "clip".to_string(),
+                score: 0.0,
+            })
+        })
+        .map_err(|e| format!("Failed to execute clipboard FTS5 query: {e}"))?;
+
+    let mut hits = Vec::new();
+    for r in rows {
+        hits.push(r.map_err(|e| format!("Failed to read clipboard FTS5 hit: {e}"))?);
+    }
+    Ok(hits)
 }
 
 // =============================================================================
@@ -1252,16 +1847,25 @@ pub fn search_unified_hybrid(
     until_iso: Option<&str>,
     prefer_actionable: bool,
 ) -> Result<Vec<MemorySearchHit>, String> {
+    if scope == SearchScope::ClipboardOnly {
+        if query.trim().is_empty() {
+            return list_recent_clipboard(conn, limit);
+        }
+        return search_clipboard_fts(conn, query, limit);
+    }
+
     const RRF_K: f64 = 60.0;
     let candidate_k = limit.max(1).saturating_mul(6).min(50);
 
     let include_screens = matches!(scope, SearchScope::Unified | SearchScope::ScreenOnly);
     let include_files = matches!(scope, SearchScope::Unified | SearchScope::FileOnly);
+    let include_clips = scope == SearchScope::Unified && !prefer_actionable;
 
     #[derive(Hash, PartialEq, Eq, Clone, Copy)]
     enum CandidateKey {
         Screen(i64),
         File(i64),
+        Clip(i64),
     }
 
     struct RrfEntry {
@@ -1317,6 +1921,25 @@ pub fn search_unified_hybrid(
         }
     }
 
+    if include_clips {
+        let clip_fts = search_clipboard_fts(conn, query, candidate_k)?;
+        for (idx, hit) in clip_fts.into_iter().enumerate() {
+            if !matches_time_window(&hit.captured_at, since_iso, until_iso) {
+                continue;
+            }
+            let rrf_term = 1.0 / (RRF_K + (idx + 1) as f64);
+            combined.insert(
+                CandidateKey::Clip(hit.id),
+                RrfEntry {
+                    hit,
+                    rrf_score: rrf_term,
+                    has_fts: true,
+                    has_vec: false,
+                },
+            );
+        }
+    }
+
     if include_files {
         let file_fts = search_file_chunks_fts(conn, query, candidate_k)?;
         for (idx, hit) in file_fts.into_iter().enumerate() {
@@ -1358,6 +1981,25 @@ pub fn search_unified_hybrid(
                     );
                 }
             }
+        }
+    }
+
+    if include_clips {
+        let clip_fts = search_clipboard_fts(conn, query, candidate_k)?;
+        for (idx, hit) in clip_fts.into_iter().enumerate() {
+            if !matches_time_window(&hit.captured_at, since_iso, until_iso) {
+                continue;
+            }
+            let rrf_term = 1.0 / (RRF_K + (idx + 1) as f64);
+            combined.insert(
+                CandidateKey::Clip(hit.id),
+                RrfEntry {
+                    hit,
+                    rrf_score: rrf_term,
+                    has_fts: true,
+                    has_vec: false,
+                },
+            );
         }
     }
 
@@ -1609,6 +2251,29 @@ mod tests {
         assert_eq!(remaining_chunks, 0);
 
         remove_watched_folder(&conn, wf.id).expect("remove folder");
+
+        // Verify Stage 7 workflows & clipboard history + FTS5 + prune.
+        let workflows = list_workflows(&conn).expect("list seeded workflows");
+        assert_eq!(workflows.len(), 2);
+
+        insert_clipboard_entry(&conn, &Utc::now().to_rfc3339(), "notepad.exe", "alpha snippet secret")
+            .expect("insert clipboard");
+        let clip_hits = search_unified_hybrid(
+            &conn,
+            "alpha",
+            None,
+            5,
+            SearchScope::ClipboardOnly,
+            None,
+            None,
+            false,
+        )
+        .expect("clipboard fts search");
+        assert_eq!(clip_hits.len(), 1);
+        assert_eq!(clip_hits[0].result_kind, "clip");
+
+        let cleared = clear_clipboard_history(&conn, false).expect("clear clipboard");
+        assert_eq!(cleared, 1);
 
         let deleted = prune_old_captures(&conn, 0).expect("prune");
         assert_eq!(deleted, 2);

@@ -15,8 +15,105 @@ interface IndexStats {
   indexed_files_count: number;
   file_chunks_count: number;
   file_chunks_embedded_count: number;
+  clipboard_count: number;
+  workflows_count: number;
   models_ready: boolean;
 }
+
+interface WorkflowStep {
+  type: "web_app" | "exe" | "url" | "sys" | "shell" | "kill";
+  target?: string;
+  hint?: string;
+  action?: string;
+  value?: number;
+}
+
+interface WorkflowRecord {
+  id: number;
+  trigger: string;
+  description: string;
+  steps_json: string;
+  use_count: number;
+}
+
+interface ExecuteResult {
+  status: string;
+  action_id: string | null;
+  summary: string | null;
+  message: string;
+}
+
+interface DiagnosticsReport {
+  working_set_mb: number;
+  private_mb: number;
+  capture_status: string;
+  auto_throttle_enabled: boolean;
+  simulated_fullscreen: boolean;
+  power_source: string;
+  cpu_usage_pct: number;
+  captures_count: number;
+  pending_captures_count: number;
+  indexed_files_count: number;
+  file_chunks_count: number;
+  pending_chunks_count: number;
+  clipboard_count: number;
+  aliases_count: number;
+  workflows_count: number;
+  db_size_bytes: number;
+  wal_size_bytes: number;
+  captures_dir_bytes: number;
+  models_dir_bytes: number;
+  avg_ocr_latency_ms: number;
+  last_worker_run_at: string | null;
+  last_worker_duration_ms: number | null;
+  last_worker_items: number | null;
+  data_dir: string;
+}
+
+interface OptimizeResult {
+  wal_checkpoint_result: string;
+  integrity_check: string;
+  db_size_bytes: number;
+  wal_size_bytes: number;
+  duration_ms: number;
+}
+
+interface ConfigSyncSummary {
+  path: string;
+  aliases_count: number;
+  workflows_count: number;
+  privacy_rules_count: number;
+  watched_folders_count: number;
+  settings_count: number;
+}
+
+interface BackupSummary {
+  path: string;
+  archive_bytes: number;
+  created_at: string;
+  captures_count: number;
+  workflows_count: number;
+}
+
+type DashTab = "folders" | "workflows" | "privacy" | "health";
+
+const SYS_ACTIONS = [
+  "mute",
+  "unmute",
+  "volume",
+  "play",
+  "pause",
+  "next_track",
+  "prev_track",
+  "snap_left",
+  "snap_right",
+  "maximize",
+  "minimize",
+  "lock",
+  "sleep",
+  "restart",
+  "shutdown",
+];
 
 function formatRelativeTime(iso: string | null): string {
   if (!iso) return "Pending scan";
@@ -31,21 +128,65 @@ function formatRelativeTime(iso: string | null): string {
   return `${Math.floor(diffHr / 24)}d ago`;
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function parseSteps(stepsJson: string): WorkflowStep[] {
+  try {
+    const parsed = JSON.parse(stepsJson);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function describeStep(step: WorkflowStep): string {
+  if (step.type === "sys") {
+    if (step.action === "volume") return `sys: vol ${step.value ?? 50}%`;
+    return `sys: ${step.action ?? ""}`;
+  }
+  return `${step.type}: ${step.target ?? ""}`;
+}
+
 export function Dashboard() {
+  const [activeTab, setActiveTab] = useState<DashTab>("folders");
   const [folders, setFolders] = useState<WatchedFolderInfo[]>([]);
+  const [workflows, setWorkflows] = useState<WorkflowRecord[]>([]);
   const [stats, setStats] = useState<IndexStats | null>(null);
   const [newPath, setNewPath] = useState("");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // Workflow editor state
+  const [editingWfId, setEditingWfId] = useState<number | null>(null);
+  const [wfTrigger, setWfTrigger] = useState("");
+  const [wfDesc, setWfDesc] = useState("");
+  const [wfSteps, setWfSteps] = useState<WorkflowStep[]>([
+    { type: "web_app", target: "", hint: "" },
+  ]);
+  const [confirmWipe, setConfirmWipe] = useState(false);
+  const [diag, setDiag] = useState<DiagnosticsReport | null>(null);
+  const [optimizeResult, setOptimizeResult] = useState<OptimizeResult | null>(null);
+  const [backupPassphrase, setBackupPassphrase] = useState("");
+  const [maintBusy, setMaintBusy] = useState(false);
 
   const refreshAll = useCallback(async () => {
     try {
-      const [folderList, indexStats] = await Promise.all([
+      const [folderList, indexStats, wfList, diagReport] = await Promise.all([
         invoke<WatchedFolderInfo[]>("list_watched_folders"),
         invoke<IndexStats>("get_index_stats"),
+        invoke<WorkflowRecord[]>("list_workflows"),
+        invoke<DiagnosticsReport>("get_diagnostics"),
       ]);
       setFolders(folderList);
       setStats(indexStats);
+      setWorkflows(wfList);
+      setDiag(diagReport);
     } catch (err) {
       setErrorMsg(String(err));
     }
@@ -91,7 +232,7 @@ export function Dashboard() {
     }
   };
 
-  const handleRemove = async (id: number) => {
+  const handleRemoveFolder = async (id: number) => {
     setErrorMsg(null);
     try {
       await invoke("remove_watched_folder", { id });
@@ -101,7 +242,7 @@ export function Dashboard() {
     }
   };
 
-  const handleToggle = async (folder: WatchedFolderInfo) => {
+  const handleToggleFolder = async (folder: WatchedFolderInfo) => {
     setErrorMsg(null);
     try {
       await invoke("toggle_watched_folder", {
@@ -124,13 +265,273 @@ export function Dashboard() {
     }
   };
 
+  const resetWorkflowForm = () => {
+    setEditingWfId(null);
+    setWfTrigger("");
+    setWfDesc("");
+    setWfSteps([{ type: "web_app", target: "", hint: "" }]);
+  };
+
+  const handleEditWorkflow = (wf: WorkflowRecord) => {
+    setEditingWfId(wf.id);
+    setWfTrigger(wf.trigger);
+    setWfDesc(wf.description);
+    const parsed = parseSteps(wf.steps_json);
+    setWfSteps(parsed.length > 0 ? parsed : [{ type: "web_app", target: "", hint: "" }]);
+    setErrorMsg(null);
+    setStatusMsg(null);
+  };
+
+  const handleSaveWorkflow = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    setStatusMsg(null);
+    const cleanSteps = wfSteps.filter((s) =>
+      s.type === "sys" ? Boolean(s.action) : Boolean(s.target?.trim()),
+    );
+    if (!wfTrigger.trim()) {
+      setErrorMsg("Workflow trigger cannot be empty.");
+      return;
+    }
+    if (cleanSteps.length === 0) {
+      setErrorMsg("Add at least one valid workflow step.");
+      return;
+    }
+
+    try {
+      await invoke("save_workflow", {
+        id: editingWfId,
+        trigger: wfTrigger.trim(),
+        description: wfDesc.trim() || `${cleanSteps.length}-step workflow`,
+        stepsJson: JSON.stringify(cleanSteps),
+      });
+      setStatusMsg(`Saved workflow '${wfTrigger.trim()}'.`);
+      resetWorkflowForm();
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleDeleteWorkflow = async (id: number) => {
+    setErrorMsg(null);
+    try {
+      await invoke("delete_workflow", { id });
+      if (editingWfId === id) resetWorkflowForm();
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleTestWorkflow = async (wf: WorkflowRecord) => {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await invoke<ExecuteResult>("run_workflow_by_id", { id: wf.id });
+      if (res.status === "confirm_required" && res.action_id) {
+        if (window.confirm(`Run guarded workflow "${res.summary ?? wf.trigger}"?`)) {
+          const confirmed = await invoke<ExecuteResult>("confirm_action", {
+            actionId: res.action_id,
+          });
+          setStatusMsg(confirmed.message);
+        } else {
+          await invoke("cancel_pending_action", { actionId: res.action_id });
+        }
+      } else {
+        setStatusMsg(res.message);
+      }
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const updateStepAt = (idx: number, patch: Partial<WorkflowStep>) => {
+    setWfSteps((prev) =>
+      prev.map((step, i) => (i === idx ? { ...step, ...patch } : step)),
+    );
+  };
+
+  const handleClearClipboard = async () => {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const removed = await invoke<number>("clear_clipboard_history", {
+        includePinned: false,
+      });
+      setStatusMsg(`Cleared ${removed} unpinned clipboard item(s).`);
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleWipeAllMemory = async () => {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      await invoke("wipe_all_memory");
+      setConfirmWipe(false);
+      setStatusMsg("Wiped all screen captures and unpinned clipboard history.");
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleToggleAutoThrottle = async () => {
+    if (!diag) return;
+    setErrorMsg(null);
+    try {
+      const next = !diag.auto_throttle_enabled;
+      await invoke("set_auto_throttle_enabled", { enabled: next });
+      setStatusMsg(`Smart auto-throttle ${next ? "enabled" : "disabled"}.`);
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleToggleSimFullscreen = async () => {
+    if (!diag) return;
+    setErrorMsg(null);
+    try {
+      const next = !diag.simulated_fullscreen;
+      await invoke("set_simulated_fullscreen_throttle", { enabled: next });
+      setStatusMsg(
+        next
+          ? "Simulated fullscreen throttle active (capture & worker will pause)."
+          : "Simulated fullscreen throttle cleared.",
+      );
+      window.setTimeout(() => void refreshAll(), 400);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleRunWorkerNow = async () => {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setMaintBusy(true);
+    try {
+      const msg = await invoke<string>("run_worker_now");
+      setStatusMsg(msg);
+      window.setTimeout(() => void refreshAll(), 1200);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setMaintBusy(false);
+    }
+  };
+
+  const handleOptimizeDb = async () => {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setMaintBusy(true);
+    try {
+      const res = await invoke<OptimizeResult>("optimize_database");
+      setOptimizeResult(res);
+      setStatusMsg(
+        `Database optimized in ${res.duration_ms} ms — integrity_check: ${res.integrity_check}`,
+      );
+      await refreshAll();
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setMaintBusy(false);
+    }
+  };
+
+  const handleExportConfig = async () => {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await invoke<ConfigSyncSummary | null>("export_config_json", { path: null });
+      if (res) {
+        setStatusMsg(
+          `Exported ${res.aliases_count} aliases, ${res.workflows_count} workflows, ${res.privacy_rules_count} privacy rules & ${res.watched_folders_count} folders to ${res.path}`,
+        );
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleImportConfig = async () => {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await invoke<ConfigSyncSummary | null>("import_config_json", { path: null });
+      if (res) {
+        setStatusMsg(
+          `Imported ${res.aliases_count} aliases, ${res.workflows_count} workflows & ${res.watched_folders_count} folders from ${res.path}`,
+        );
+        await refreshAll();
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
+  };
+
+  const handleCreateBackup = async () => {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    if (backupPassphrase.length < 4) {
+      setErrorMsg("Enter a backup passphrase (at least 4 characters).");
+      return;
+    }
+    setMaintBusy(true);
+    try {
+      const res = await invoke<BackupSummary | null>("create_encrypted_backup", {
+        passphrase: backupPassphrase,
+        path: null,
+      });
+      if (res) {
+        setStatusMsg(
+          `Created encrypted backup (${formatBytes(res.archive_bytes)}, ${res.captures_count} captures) at ${res.path}`,
+        );
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setMaintBusy(false);
+    }
+  };
+
+  const handleRestoreBackup = async () => {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    if (backupPassphrase.length < 4) {
+      setErrorMsg("Enter the backup passphrase before restoring.");
+      return;
+    }
+    setMaintBusy(true);
+    try {
+      const res = await invoke<BackupSummary | null>("restore_encrypted_backup", {
+        passphrase: backupPassphrase,
+        path: null,
+      });
+      if (res) {
+        setStatusMsg(
+          `Restored snapshot from ${res.path} (${res.captures_count} captures, ${res.workflows_count} workflows).`,
+        );
+        await refreshAll();
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setMaintBusy(false);
+    }
+  };
+
   return (
     <div className="dashboard-root">
       <header className="dashboard-header">
         <div>
           <h1 className="dashboard-title">Manuu Dashboard</h1>
           <p className="dashboard-subtitle">
-            Local-first multimodal memory &amp; watched document folders
+            Local-first multimodal memory, workflows &amp; privacy controls
           </p>
         </div>
         <div className="dashboard-header-actions">
@@ -157,12 +558,16 @@ export function Dashboard() {
           <div className="stat-card">
             <span className="stat-label">Indexed Files</span>
             <strong className="stat-value">{stats.indexed_files_count}</strong>
-            <span className="stat-sub">PDF, text/code, images</span>
+            <span className="stat-sub">
+              {stats.file_chunks_count} chunks ({stats.file_chunks_embedded_count} vec)
+            </span>
           </div>
           <div className="stat-card">
-            <span className="stat-label">File Chunks</span>
-            <strong className="stat-value">{stats.file_chunks_count}</strong>
-            <span className="stat-sub">{stats.file_chunks_embedded_count} embedded</span>
+            <span className="stat-label">Clipboard &amp; Macros</span>
+            <strong className="stat-value">
+              {stats.clipboard_count} / {stats.workflows_count}
+            </strong>
+            <span className="stat-sub">clips / workflows</span>
           </div>
           <div className="stat-card">
             <span className="stat-label">Semantic Engine</span>
@@ -174,80 +579,559 @@ export function Dashboard() {
         </section>
       )}
 
-      <section className="watched-section">
-        <div className="section-header">
-          <div>
-            <h2 className="section-title">Watched Folders</h2>
-            <p className="section-desc">
-              Event-driven indexing for PDFs, Markdown/code/text notes, and images (skips{" "}
-              <code>node_modules</code>, <code>.git</code>, <code>target</code>, and files &gt; 25 MB).
-            </p>
-          </div>
-          <button type="button" className="dash-btn" onClick={() => void handlePickFolder()}>
-            Choose Folder...
-          </button>
-        </div>
+      <nav className="dash-tabs" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "folders"}
+          className={`dash-tab${activeTab === "folders" ? " active" : ""}`}
+          onClick={() => setActiveTab("folders")}
+        >
+          Watched Folders
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "workflows"}
+          className={`dash-tab${activeTab === "workflows" ? " active" : ""}`}
+          onClick={() => setActiveTab("workflows")}
+        >
+          Workflows ({workflows.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "privacy"}
+          className={`dash-tab${activeTab === "privacy" ? " active" : ""}`}
+          onClick={() => setActiveTab("privacy")}
+        >
+          Privacy &amp; Storage
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "health"}
+          className={`dash-tab${activeTab === "health" ? " active" : ""}`}
+          onClick={() => setActiveTab("health")}
+        >
+          Health &amp; Backup
+        </button>
+      </nav>
 
-        <form className="add-folder-form" onSubmit={(e) => void handleAddPath(e)}>
-          <input
-            type="text"
-            className="dash-input"
-            value={newPath}
-            onChange={(e) => setNewPath(e.target.value)}
-            placeholder="Paste a folder path (e.g. C:\Users\You\Documents)..."
-          />
-          <button type="submit" className="dash-btn primary" disabled={busy}>
-            Add Folder
-          </button>
-        </form>
+      {errorMsg && <div className="dash-error">{errorMsg}</div>}
+      {statusMsg && <div className="dash-success">{statusMsg}</div>}
 
-        {errorMsg && <div className="dash-error">{errorMsg}</div>}
-
-        <div className="folder-list">
-          {folders.length === 0 ? (
-            <div className="empty-folders">
-              No watched folders yet. Choose or paste a folder path above to start indexing local files.
+      {activeTab === "folders" && (
+        <section className="watched-section">
+          <div className="section-header">
+            <div>
+              <h2 className="section-title">Watched Folders</h2>
+              <p className="section-desc">
+                Event-driven indexing for PDFs, Markdown/code/text notes, and images (skips{" "}
+                <code>node_modules</code>, <code>.git</code>, <code>target</code>, and files &gt; 25 MB).
+              </p>
             </div>
-          ) : (
-            folders.map((folder) => (
-              <div key={folder.id} className="folder-row">
-                <div className="folder-main">
-                  <div className="folder-path" title={folder.folder_path}>
-                    {folder.folder_path}
+            <button type="button" className="dash-btn" onClick={() => void handlePickFolder()}>
+              Choose Folder...
+            </button>
+          </div>
+
+          <form className="add-folder-form" onSubmit={(e) => void handleAddPath(e)}>
+            <input
+              type="text"
+              className="dash-input"
+              value={newPath}
+              onChange={(e) => setNewPath(e.target.value)}
+              placeholder="Paste a folder path (e.g. C:\Users\You\Documents)..."
+            />
+            <button type="submit" className="dash-btn primary" disabled={busy}>
+              Add Folder
+            </button>
+          </form>
+
+          <div className="folder-list">
+            {folders.length === 0 ? (
+              <div className="empty-folders">
+                No watched folders yet. Choose or paste a folder path above to start indexing local files.
+              </div>
+            ) : (
+              folders.map((folder) => (
+                <div key={folder.id} className="folder-row">
+                  <div className="folder-main">
+                    <div className="folder-path" title={folder.folder_path}>
+                      {folder.folder_path}
+                    </div>
+                    <div className="folder-meta">
+                      <span className="folder-pill">{folder.file_count} files</span>
+                      <span>Last scanned: {formatRelativeTime(folder.last_scanned_at)}</span>
+                    </div>
                   </div>
-                  <div className="folder-meta">
-                    <span className="folder-pill">{folder.file_count} files</span>
-                    <span>Last scanned: {formatRelativeTime(folder.last_scanned_at)}</span>
+                  <div className="folder-actions">
+                    <button
+                      type="button"
+                      className={`dash-btn small${folder.enabled ? " active" : ""}`}
+                      onClick={() => void handleToggleFolder(folder)}
+                    >
+                      {folder.enabled ? "Enabled" : "Paused"}
+                    </button>
+                    <button
+                      type="button"
+                      className="dash-btn small"
+                      onClick={() => void handleRescan(folder.folder_path)}
+                    >
+                      Rescan
+                    </button>
+                    <button
+                      type="button"
+                      className="dash-btn small danger"
+                      onClick={() => void handleRemoveFolder(folder.id)}
+                    >
+                      Remove
+                    </button>
                   </div>
                 </div>
-                <div className="folder-actions">
-                  <button
-                    type="button"
-                    className={`dash-btn small${folder.enabled ? " active" : ""}`}
-                    onClick={() => void handleToggle(folder)}
+              ))
+            )}
+          </div>
+        </section>
+      )}
+
+      {activeTab === "workflows" && (
+        <section className="watched-section">
+          <div className="section-header">
+            <div>
+              <h2 className="section-title">
+                {editingWfId ? "Edit Workflow" : "Create Multi-Step Workflow"}
+              </h2>
+              <p className="section-desc">
+                Chain web apps, executables, URLs, and native system controls into one trigger
+                usable from text or voice (<code>Ctrl+Shift+V</code>).
+              </p>
+            </div>
+            {editingWfId && (
+              <button type="button" className="dash-btn" onClick={resetWorkflowForm}>
+                Cancel Edit
+              </button>
+            )}
+          </div>
+
+          <form className="wf-form" onSubmit={(e) => void handleSaveWorkflow(e)}>
+            <div className="wf-meta-row">
+              <input
+                type="text"
+                className="dash-input"
+                value={wfTrigger}
+                onChange={(e) => setWfTrigger(e.target.value)}
+                placeholder="Trigger phrase (e.g. morning setup)"
+              />
+              <input
+                type="text"
+                className="dash-input"
+                value={wfDesc}
+                onChange={(e) => setWfDesc(e.target.value)}
+                placeholder="Short description..."
+              />
+            </div>
+
+            <div className="wf-steps-list">
+              {wfSteps.map((step, idx) => (
+                <div key={idx} className="wf-step-row">
+                  <span className="wf-step-num">{idx + 1}</span>
+                  <select
+                    className="dash-select"
+                    value={step.type}
+                    onChange={(e) => {
+                      const nextType = e.target.value as WorkflowStep["type"];
+                      updateStepAt(idx, {
+                        type: nextType,
+                        action: nextType === "sys" ? step.action || "mute" : undefined,
+                      });
+                    }}
                   >
-                    {folder.enabled ? "Enabled" : "Paused"}
-                  </button>
-                  <button
-                    type="button"
-                    className="dash-btn small"
-                    onClick={() => void handleRescan(folder.folder_path)}
-                  >
-                    Rescan
-                  </button>
+                    <option value="web_app">Web App (--app)</option>
+                    <option value="exe">Executable / App</option>
+                    <option value="url">URL</option>
+                    <option value="sys">System Control</option>
+                    <option value="shell">Shell (Guarded)</option>
+                    <option value="kill">Kill Process (Guarded)</option>
+                  </select>
+
+                  {step.type === "sys" ? (
+                    <>
+                      <select
+                        className="dash-select"
+                        value={step.action ?? "mute"}
+                        onChange={(e) => updateStepAt(idx, { action: e.target.value })}
+                      >
+                        {SYS_ACTIONS.map((a) => (
+                          <option key={a} value={a}>
+                            {a}
+                          </option>
+                        ))}
+                      </select>
+                      {step.action === "volume" && (
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          className="dash-input small-num"
+                          value={step.value ?? 40}
+                          onChange={(e) =>
+                            updateStepAt(idx, { value: Number(e.target.value) })
+                          }
+                        />
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <input
+                        type="text"
+                        className="dash-input"
+                        value={step.target ?? ""}
+                        onChange={(e) => updateStepAt(idx, { target: e.target.value })}
+                        placeholder={
+                          step.type === "web_app" || step.type === "url"
+                            ? "https://..."
+                            : step.type === "kill"
+                              ? "notepad.exe"
+                              : "Target path or command..."
+                        }
+                      />
+                      {(step.type === "web_app" || step.type === "exe") && (
+                        <input
+                          type="text"
+                          className="dash-input hint-input"
+                          value={step.hint ?? ""}
+                          onChange={(e) => updateStepAt(idx, { hint: e.target.value })}
+                          placeholder="Window hint (optional)"
+                        />
+                      )}
+                    </>
+                  )}
+
                   <button
                     type="button"
                     className="dash-btn small danger"
-                    onClick={() => void handleRemove(folder.id)}
+                    onClick={() =>
+                      setWfSteps((prev) =>
+                        prev.length > 1 ? prev.filter((_, i) => i !== idx) : prev,
+                      )
+                    }
                   >
-                    Remove
+                    ×
                   </button>
                 </div>
+              ))}
+            </div>
+
+            <div className="wf-form-actions">
+              <button
+                type="button"
+                className="dash-btn"
+                onClick={() =>
+                  setWfSteps((prev) => [...prev, { type: "sys", action: "mute" }])
+                }
+              >
+                + Add Step
+              </button>
+              <button type="submit" className="dash-btn primary">
+                {editingWfId ? "Update Workflow" : "Save Workflow"}
+              </button>
+            </div>
+          </form>
+
+          <div className="folder-list">
+            {workflows.map((wf) => {
+              const steps = parseSteps(wf.steps_json);
+              return (
+                <div key={wf.id} className="folder-row">
+                  <div className="folder-main">
+                    <div className="folder-path">
+                      <span className="wf-trigger-badge">{wf.trigger}</span>{" "}
+                      <span className="wf-desc-inline">{wf.description}</span>
+                    </div>
+                    <div className="folder-meta">
+                      {steps.map((st, sIdx) => (
+                        <span key={sIdx} className="folder-pill">
+                          {describeStep(st)}
+                        </span>
+                      ))}
+                      <span>Runs: {wf.use_count}</span>
+                    </div>
+                  </div>
+                  <div className="folder-actions">
+                    <button
+                      type="button"
+                      className="dash-btn small active"
+                      onClick={() => void handleTestWorkflow(wf)}
+                    >
+                      Test Run
+                    </button>
+                    <button
+                      type="button"
+                      className="dash-btn small"
+                      onClick={() => handleEditWorkflow(wf)}
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      className="dash-btn small danger"
+                      onClick={() => void handleDeleteWorkflow(wf.id)}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {activeTab === "privacy" && (
+        <section className="watched-section">
+          <div className="section-header">
+            <div>
+              <h2 className="section-title">Privacy &amp; Storage</h2>
+              <p className="section-desc">
+                Password managers, Incognito/InPrivate windows, and Windows privacy clipboard
+                formats are automatically excluded from both screen capture and clipboard history.
+              </p>
+            </div>
+          </div>
+
+          <div className="privacy-cards">
+            <div className="folder-row">
+              <div className="folder-main">
+                <div className="folder-path">Clipboard History</div>
+                <div className="folder-meta">
+                  <span>
+                    {stats?.clipboard_count ?? 0} stored item(s) · auto-pruned after 7 days or 500
+                    rows
+                  </span>
+                </div>
               </div>
-            ))
+              <div className="folder-actions">
+                <button
+                  type="button"
+                  className="dash-btn danger"
+                  onClick={() => void handleClearClipboard()}
+                >
+                  Clear Clipboard History
+                </button>
+              </div>
+            </div>
+
+            <div className="folder-row">
+              <div className="folder-main">
+                <div className="folder-path">Wipe All Memory</div>
+                <div className="folder-meta">
+                  <span>
+                    Removes all saved screen captures, embeddings, and unpinned clipboard history
+                  </span>
+                </div>
+              </div>
+              <div className="folder-actions">
+                {confirmWipe ? (
+                  <>
+                    <button
+                      type="button"
+                      className="dash-btn danger"
+                      onClick={() => void handleWipeAllMemory()}
+                    >
+                      Confirm Wipe
+                    </button>
+                    <button
+                      type="button"
+                      className="dash-btn"
+                      onClick={() => setConfirmWipe(false)}
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="dash-btn danger"
+                    onClick={() => setConfirmWipe(true)}
+                  >
+                    Wipe All Memory
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {activeTab === "health" && (
+        <section className="watched-section">
+          <div className="section-header">
+            <div>
+              <h2 className="section-title">Live Diagnostics &amp; Auto-Throttle</h2>
+              <p className="section-desc">
+                Runtime telemetry, fullscreen/battery auto-pause state, database maintenance, and
+                portable backups.
+              </p>
+            </div>
+            <div className="folder-actions">
+              <button
+                type="button"
+                className={`dash-btn small${diag?.auto_throttle_enabled ? " active" : ""}`}
+                onClick={() => void handleToggleAutoThrottle()}
+              >
+                Auto-Throttle: {diag?.auto_throttle_enabled ? "ON" : "OFF"}
+              </button>
+              <button
+                type="button"
+                className={`dash-btn small${diag?.simulated_fullscreen ? " danger" : ""}`}
+                onClick={() => void handleToggleSimFullscreen()}
+              >
+                {diag?.simulated_fullscreen ? "Stop Fullscreen Test" : "Test Fullscreen Pause"}
+              </button>
+            </div>
+          </div>
+
+          {diag && (
+            <>
+              <div className="stats-grid">
+                <div className="stat-card">
+                  <span className="stat-label">Process RAM</span>
+                  <strong className="stat-value">{diag.working_set_mb.toFixed(1)} MB</strong>
+                  <span className="stat-sub">Private: {diag.private_mb.toFixed(1)} MB</span>
+                </div>
+                <div className="stat-card">
+                  <span className="stat-label">Capture State</span>
+                  <strong className="stat-value diag-status-val">{diag.capture_status}</strong>
+                  <span className="stat-sub">
+                    {diag.power_source} · CPU {diag.cpu_usage_pct.toFixed(0)}%
+                  </span>
+                </div>
+                <div className="stat-card">
+                  <span className="stat-label">Pending Queue</span>
+                  <strong className="stat-value">
+                    {diag.pending_captures_count + diag.pending_chunks_count}
+                  </strong>
+                  <span className="stat-sub">
+                    {diag.pending_captures_count} screen / {diag.pending_chunks_count} file
+                  </span>
+                </div>
+                <div className="stat-card">
+                  <span className="stat-label">OCR &amp; Worker</span>
+                  <strong className="stat-value">{diag.avg_ocr_latency_ms.toFixed(0)} ms</strong>
+                  <span className="stat-sub">
+                    {diag.last_worker_run_at
+                      ? `Worker: ${formatRelativeTime(diag.last_worker_run_at)} (${diag.last_worker_duration_ms ?? 0} ms)`
+                      : "Worker: Idle"}
+                  </span>
+                </div>
+              </div>
+
+              <div className="diag-storage-bar">
+                <span className="folder-pill">DB: {formatBytes(diag.db_size_bytes)}</span>
+                <span className="folder-pill">WAL: {formatBytes(diag.wal_size_bytes)}</span>
+                <span className="folder-pill">
+                  Captures: {formatBytes(diag.captures_dir_bytes)}
+                </span>
+                <span className="folder-pill">Models: {formatBytes(diag.models_dir_bytes)}</span>
+                <span className="folder-pill">Aliases: {diag.aliases_count}</span>
+              </div>
+            </>
           )}
-        </div>
-      </section>
+
+          <div className="privacy-cards">
+            <div className="folder-row">
+              <div className="folder-main">
+                <div className="folder-path">Worker &amp; Database Maintenance</div>
+                <div className="folder-meta">
+                  <span>
+                    {optimizeResult
+                      ? `Last Optimize: integrity=${optimizeResult.integrity_check} (${optimizeResult.wal_checkpoint_result})`
+                      : "Trigger pending embeddings immediately or run WAL truncate + integrity_check"}
+                  </span>
+                </div>
+              </div>
+              <div className="folder-actions">
+                <button
+                  type="button"
+                  className="dash-btn"
+                  disabled={maintBusy}
+                  onClick={() => void handleRunWorkerNow()}
+                >
+                  Run Worker Now
+                </button>
+                <button
+                  type="button"
+                  className="dash-btn primary"
+                  disabled={maintBusy}
+                  onClick={() => void handleOptimizeDb()}
+                >
+                  Optimize Database
+                </button>
+              </div>
+            </div>
+
+            <div className="folder-row">
+              <div className="folder-main">
+                <div className="folder-path">Portable Config (JSON)</div>
+                <div className="folder-meta">
+                  <span>
+                    Export or import aliases, workflows, privacy rules, watched folders &amp;
+                    settings
+                  </span>
+                </div>
+              </div>
+              <div className="folder-actions">
+                <button type="button" className="dash-btn" onClick={() => void handleExportConfig()}>
+                  Export Config JSON
+                </button>
+                <button
+                  type="button"
+                  className="dash-btn primary"
+                  onClick={() => void handleImportConfig()}
+                >
+                  Import Config JSON
+                </button>
+              </div>
+            </div>
+
+            <div className="folder-row">
+              <div className="folder-main">
+                <div className="folder-path">Passphrase-Encrypted Snapshot (.membackup)</div>
+                <div className="folder-meta">
+                  <span>Argon2id + AES-256-GCM full SQLite snapshot for cross-machine restore</span>
+                </div>
+              </div>
+              <div className="folder-actions backup-controls">
+                <input
+                  type="password"
+                  className="dash-input backup-pass-input"
+                  value={backupPassphrase}
+                  onChange={(e) => setBackupPassphrase(e.target.value)}
+                  placeholder="Passphrase..."
+                />
+                <button
+                  type="button"
+                  className="dash-btn"
+                  disabled={maintBusy}
+                  onClick={() => void handleCreateBackup()}
+                >
+                  Backup (.membackup)
+                </button>
+                <button
+                  type="button"
+                  className="dash-btn primary"
+                  disabled={maintBusy}
+                  onClick={() => void handleRestoreBackup()}
+                >
+                  Restore
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
     </div>
   );
 }

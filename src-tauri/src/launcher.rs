@@ -125,6 +125,110 @@ pub fn pick_folder_dialog() -> Option<String> {
     None
 }
 
+#[cfg(windows)]
+pub fn pick_save_file_dialog(default_name: &str, filter_label: &str, filter_pattern: &str) -> Option<String> {
+    let default_name = default_name.to_string();
+    let filter_label = filter_label.to_string();
+    let filter_pattern = filter_pattern.to_string();
+    std::thread::spawn(move || unsafe {
+        use windows::core::{HSTRING, PCWSTR};
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+        use windows::Win32::UI::Shell::{
+            FileSaveDialog, IFileSaveDialog, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT,
+            SIGDN_FILESYSPATH,
+        };
+
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = (|| -> Option<String> {
+            let dialog: IFileSaveDialog =
+                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let mut opts = dialog.GetOptions().ok()?;
+            opts |= FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT;
+            dialog.SetOptions(opts).ok()?;
+
+            let label_w = HSTRING::from(&filter_label);
+            let pattern_w = HSTRING::from(&filter_pattern);
+            let spec = [COMDLG_FILTERSPEC {
+                pszName: PCWSTR(label_w.as_ptr()),
+                pszSpec: PCWSTR(pattern_w.as_ptr()),
+            }];
+            let _ = dialog.SetFileTypes(&spec);
+            let _ = dialog.SetFileName(&HSTRING::from(&default_name));
+            dialog.Show(None).ok()?;
+            let item = dialog.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as *const std::ffi::c_void));
+            path
+        })();
+        CoUninitialize();
+        result
+    })
+    .join()
+    .ok()
+    .flatten()
+}
+
+#[cfg(not(windows))]
+pub fn pick_save_file_dialog(_default_name: &str, _filter_label: &str, _filter_pattern: &str) -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+pub fn pick_open_file_dialog(filter_label: &str, filter_pattern: &str) -> Option<String> {
+    let filter_label = filter_label.to_string();
+    let filter_pattern = filter_pattern.to_string();
+    std::thread::spawn(move || unsafe {
+        use windows::core::{HSTRING, PCWSTR};
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+        use windows::Win32::UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+            SIGDN_FILESYSPATH,
+        };
+
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = (|| -> Option<String> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let mut opts = dialog.GetOptions().ok()?;
+            opts |= FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST;
+            dialog.SetOptions(opts).ok()?;
+
+            let label_w = HSTRING::from(&filter_label);
+            let pattern_w = HSTRING::from(&filter_pattern);
+            let spec = [COMDLG_FILTERSPEC {
+                pszName: PCWSTR(label_w.as_ptr()),
+                pszSpec: PCWSTR(pattern_w.as_ptr()),
+            }];
+            let _ = dialog.SetFileTypes(&spec);
+            dialog.Show(None).ok()?;
+            let item = dialog.GetResult().ok()?;
+            let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as *const std::ffi::c_void));
+            path
+        })();
+        CoUninitialize();
+        result
+    })
+    .join()
+    .ok()
+    .flatten()
+}
+
+#[cfg(not(windows))]
+pub fn pick_open_file_dialog(_filter_label: &str, _filter_pattern: &str) -> Option<String> {
+    None
+}
+
 /// Focuses an existing window matching `window_title` / `app_name`, or spawns `app_name` if needed.
 pub fn focus_or_launch_app(app_name: &str, window_title: &str) -> Result<LaunchOutcome, String> {
     let title_hint = window_title.trim();

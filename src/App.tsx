@@ -3,8 +3,9 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 
-interface AppAlias {
+interface SuggestionItem {
   id: number;
+  kind: "action" | "workflow" | "alias" | string;
   trigger: string;
   launch_type: string;
   target: string;
@@ -14,7 +15,7 @@ interface AppAlias {
 
 interface MemorySearchHit {
   id: number;
-  result_kind: "screen" | "file" | string;
+  result_kind: "screen" | "file" | "clip" | string;
   captured_at: string;
   app_name: string;
   window_title: string;
@@ -103,12 +104,19 @@ function detectScopeLabel(query: string): string | null {
   const lower = query.trim().toLowerCase();
   if (lower.startsWith("file:")) return "Files";
   if (lower.startsWith("screen:")) return "Screens";
+  if (lower.startsWith("clip:")) return "Clipboard";
   return null;
+}
+
+function suggestionBadgeLabel(item: SuggestionItem): string {
+  if (item.kind === "action") return "Action";
+  if (item.kind === "workflow") return "Workflow";
+  return "Action";
 }
 
 export function App() {
   const [query, setQuery] = useState("");
-  const [suggestions, setSuggestions] = useState<AppAlias[]>([]);
+  const [suggestions, setSuggestions] = useState<SuggestionItem[]>([]);
   const [tier2Preview, setTier2Preview] = useState<Tier2Preview | null>(null);
   const [memoryHits, setMemoryHits] = useState<MemorySearchHit[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -203,7 +211,11 @@ export function App() {
     async (hit: MemorySearchHit) => {
       const textToCopy = hit.ocr_text.trim() ? hit.ocr_text : hit.window_title;
       try {
-        await navigator.clipboard.writeText(textToCopy);
+        if (hit.result_kind === "clip") {
+          await invoke("copy_clipboard_item", { text: textToCopy });
+        } else {
+          await navigator.clipboard.writeText(textToCopy);
+        }
       } catch (err) {
         console.error("clipboard write failed:", err);
       } finally {
@@ -349,13 +361,15 @@ export function App() {
 
     setPendingConfirm(null);
 
+    const lower = trimmed.toLowerCase();
     const hasScopePrefix =
-      trimmed.toLowerCase().startsWith("file:") ||
-      trimmed.toLowerCase().startsWith("screen:");
+      lower.startsWith("file:") ||
+      lower.startsWith("screen:") ||
+      lower.startsWith("clip:");
 
     const suggestionPromise = hasScopePrefix
-      ? Promise.resolve<AppAlias[]>([])
-      : invoke<AppAlias[]>("get_suggestions", { prefix: trimmed });
+      ? Promise.resolve<SuggestionItem[]>([])
+      : invoke<SuggestionItem[]>("get_suggestions", { prefix: trimmed });
 
     suggestionPromise
       .then((items) => {
@@ -367,9 +381,12 @@ export function App() {
           setTier2Preview(null);
           setMemoryHits([]);
         } else {
+          const delay = lower.startsWith("clip:") ? 40 : 150;
           searchTimer = window.setTimeout(() => {
             Promise.all([
-              invoke<Tier2Preview | null>("resolve_tier2_preview", { input: trimmed }),
+              lower.startsWith("clip:")
+                ? Promise.resolve(null)
+                : invoke<Tier2Preview | null>("resolve_tier2_preview", { input: trimmed }),
               invoke<MemorySearchHit[]>("search_memory", { query: trimmed, limit: 8 }),
             ])
               .then(([t2, hits]) => {
@@ -389,7 +406,7 @@ export function App() {
                   console.error("Tier 2/3 live search failed:", err);
                 }
               });
-          }, 150);
+          }, delay);
         }
       })
       .catch((err) => {
@@ -509,7 +526,7 @@ export function App() {
     }
   };
 
-  const activeAlias = suggestions[selectedIndex] ?? suggestions[0];
+  const activeSuggestion = suggestions[selectedIndex] ?? suggestions[0];
   const scopeLabel = detectScopeLabel(query);
 
   return (
@@ -542,16 +559,21 @@ export function App() {
           placeholder={
             isListening
               ? "Listening... speak a command (e.g. open whatsapp)"
-              : "Launch app, open file/URL, or search memory (file: / screen:)..."
+              : "Command, workflow, or search (file: / screen: / clip:)..."
           }
           spellCheck={false}
           autoComplete="off"
           autoFocus
         />
 
-        {activeAlias ? (
+        {activeSuggestion ? (
           <span className="hint-pill">
-            {activeAlias.window_hint || activeAlias.trigger}
+            <span className={`kind-badge kind-${activeSuggestion.kind}`}>
+              {suggestionBadgeLabel(activeSuggestion)}
+            </span>
+            <span className="hint-label">
+              {activeSuggestion.window_hint || activeSuggestion.trigger}
+            </span>
             <kbd>Enter</kbd>
           </span>
         ) : tier2Preview ? (
@@ -661,7 +683,7 @@ export function App() {
             const isSelected = idx === selectedIndex;
             return (
               <li
-                key={item.id}
+                key={`${item.kind}-${item.id}-${item.trigger}`}
                 role="option"
                 aria-selected={isSelected}
                 className={`suggestion-row${isSelected ? " selected" : ""}`}
@@ -672,6 +694,9 @@ export function App() {
                 }}
               >
                 <div className="suggestion-left">
+                  <span className={`kind-badge kind-${item.kind}`}>
+                    {suggestionBadgeLabel(item)}
+                  </span>
                   <span className="suggestion-trigger">{item.trigger}</span>
                   {item.window_hint && (
                     <span className="suggestion-title">{item.window_hint}</span>
@@ -691,6 +716,8 @@ export function App() {
           {memoryHits.map((hit, idx) => {
             const isSelected = idx === selectedIndex;
             const isFile = hit.result_kind === "file";
+            const isClip = hit.result_kind === "clip";
+
             return (
               <li
                 key={`${hit.result_kind}-${hit.id}`}
@@ -727,6 +754,25 @@ export function App() {
                       {(hit.file_type ?? "FILE").toUpperCase()}
                     </span>
                   </button>
+                ) : isClip ? (
+                  <button
+                    type="button"
+                    className="file-icon-box is-clip"
+                    title="Copy clipboard item"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void copyMemoryText(hit)}
+                  >
+                    <svg width="19" height="19" viewBox="0 0 24 24" fill="none">
+                      <path
+                        d="M9 5H7C5.89543 5 5 5.89543 5 7V19C5 20.1046 5.89543 21 7 21H17C18.1046 21 19 20.1046 19 19V7C19 5.89543 18.1046 5 17 5H15M9 5C9 3.89543 9.89543 3 11 3H13C14.1046 3 15 3.89543 15 5M9 5C9 6.10457 9.89543 7 11 7H13C14.1046 7 15 6.10457 15 5"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                    <span className="file-kind-tag">CLIP</span>
+                  </button>
                 ) : (
                   <button
                     type="button"
@@ -750,25 +796,34 @@ export function App() {
                     e.preventDefault();
                     if (isFile) {
                       void openFileHit(hit);
+                    } else if (isClip) {
+                      void copyMemoryText(hit);
                     } else {
                       setPreviewHit(hit);
                     }
                   }}
                 >
                   <div className="memory-header">
-                    <span className={`memory-app${isFile ? " is-file" : ""}`}>
-                      {isFile ? "File" : hit.app_name}
+                    <span
+                      className={`kind-badge kind-${
+                        isFile ? "file" : isClip ? "clip" : "screen"
+                      }`}
+                    >
+                      {isFile ? "File" : isClip ? "Clip" : "Screen"}
                     </span>
+                    <span className="memory-app">{hit.app_name}</span>
                     {isFile && hit.page_number && (
                       <span className="pdf-page-badge">Page {hit.page_number}</span>
                     )}
-                    <span className={`memory-source source-${hit.match_source || "text"}`}>
-                      {hit.match_source === "hybrid"
-                        ? "Hybrid"
-                        : hit.match_source === "visual"
-                          ? "Visual"
-                          : "Text"}
-                    </span>
+                    {!isClip && (
+                      <span className={`memory-source source-${hit.match_source || "text"}`}>
+                        {hit.match_source === "hybrid"
+                          ? "Hybrid"
+                          : hit.match_source === "visual"
+                            ? "Visual"
+                            : "Text"}
+                      </span>
+                    )}
                     <span className="memory-title" title={hit.file_path ?? hit.window_title}>
                       {hit.window_title}
                     </span>
@@ -798,6 +853,15 @@ export function App() {
                       Copy Excerpt
                     </button>
                   </div>
+                ) : isClip ? (
+                  <button
+                    type="button"
+                    className="copy-button primary"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void copyMemoryText(hit)}
+                  >
+                    Copy Back
+                  </button>
                 ) : (
                   <button
                     type="button"

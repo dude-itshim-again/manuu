@@ -1,11 +1,16 @@
+pub mod backup;
 pub mod capture;
+pub mod clipboard;
 pub mod db;
+pub mod diagnostics;
 pub mod embeddings;
 pub mod indexer;
 pub mod launcher;
 pub mod models;
 pub mod ocr;
 pub mod router;
+pub mod sysctrl;
+pub mod throttle;
 pub mod voice;
 
 use capture::CaptureControl;
@@ -14,13 +19,15 @@ use embeddings::TextEmbedderCache;
 use models::ModelPaths;
 use router::PendingActionsState;
 use std::sync::Mutex;
+use sysctrl::LastActiveWindow;
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use voice::VoiceControl;
 
 fn show_command_bar(app: &AppHandle) {
+    app.state::<LastActiveWindow>().capture_current();
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.set_size(tauri::LogicalSize::new(640.0, 72.0));
         let _ = window.center();
@@ -54,7 +61,7 @@ fn toggle_command_bar(app: &AppHandle) {
     }
 }
 
-fn setup_tray(app: &AppHandle, capture_control: CaptureControl) -> tauri::Result<()> {
+fn setup_tray(app: &AppHandle, capture_control: CaptureControl) -> tauri::Result<TrayIcon> {
     let open_item = MenuItem::with_id(app, "open", "Open Command Bar", true, None::<&str>)?;
     let dashboard_item = MenuItem::with_id(app, "dashboard", "Dashboard", true, None::<&str>)?;
     let toggle_capture_item = MenuItem::with_id(
@@ -72,7 +79,7 @@ fn setup_tray(app: &AppHandle, capture_control: CaptureControl) -> tauri::Result
 
     let toggle_item_handle = toggle_capture_item.clone();
 
-    let mut builder = TrayIconBuilder::new()
+    let mut builder = TrayIconBuilder::with_id("main-tray")
         .menu(&menu)
         .tooltip("Manuu — Ctrl+Shift+Space | Voice: Ctrl+Shift+V")
         .show_menu_on_left_click(false)
@@ -87,6 +94,14 @@ fn setup_tray(app: &AppHandle, capture_control: CaptureControl) -> tauri::Result
                     "Pause Capture"
                 };
                 let _ = toggle_item_handle.set_text(label);
+                if let Some(tray) = app.tray_by_id("main-tray") {
+                    let tooltip = if paused {
+                        "Manuu — Paused (Manual)"
+                    } else {
+                        "Manuu — Ctrl+Shift+Space | Voice: Ctrl+Shift+V"
+                    };
+                    let _ = tray.set_tooltip(Some(tooltip));
+                }
             }
             "quit" => app.exit(0),
             _ => {}
@@ -106,8 +121,7 @@ fn setup_tray(app: &AppHandle, capture_control: CaptureControl) -> tauri::Result
         builder = builder.icon(icon.clone());
     }
 
-    builder.build(app)?;
-    Ok(())
+    builder.build(app)
 }
 
 fn register_global_hotkeys(app: &AppHandle, voice_control: VoiceControl) {
@@ -168,8 +182,11 @@ pub fn run() {
                     eprintln!("[manuu] Pruned {pruned} captures older than 30 days.");
                 }
             }
+            let _ = db::prune_clipboard_history(&conn, 7, 500);
+
             app.manage(DbState(Mutex::new(conn)));
             app.manage(PendingActionsState::default());
+            app.manage(LastActiveWindow::default());
 
             let model_paths = ModelPaths::from_data_dir(&data_dir);
             app.manage(TextEmbedderCache::new(
@@ -196,17 +213,26 @@ pub fn run() {
             let voice_control = VoiceControl::new();
             app.manage(voice_control.clone());
 
+            let tray_handle = setup_tray(app.handle(), capture_control.clone())?;
+
             capture::spawn_capture_worker(
                 db_path.clone(),
                 captures_dir,
                 capture_control.clone(),
+                move |_status, tooltip| {
+                    let _ = tray_handle.set_tooltip(Some(tooltip));
+                },
             );
 
-            let indexer_control =
-                indexer::spawn_indexer_worker(db_path, data_dir, capture_control.clone());
+            let indexer_control = indexer::spawn_indexer_worker(
+                db_path.clone(),
+                data_dir,
+                capture_control.clone(),
+            );
             app.manage(indexer_control);
 
-            setup_tray(app.handle(), capture_control)?;
+            clipboard::spawn_clipboard_listener(db_path);
+
             register_global_hotkeys(app.handle(), voice_control);
 
             Ok(())
@@ -217,6 +243,7 @@ pub fn run() {
             router::cancel_pending_action,
             router::resolve_tier2_preview,
             router::open_file_hit,
+            router::copy_clipboard_item,
             router::get_suggestions,
             router::search_memory,
             router::start_voice_input,
@@ -229,7 +256,22 @@ pub fn run() {
             router::remove_watched_folder,
             router::toggle_watched_folder,
             router::rescan_watched_folder,
+            router::list_workflows,
+            router::save_workflow,
+            router::delete_workflow,
+            router::run_workflow_by_id,
+            router::clear_clipboard_history,
+            router::wipe_all_memory,
             router::get_index_stats,
+            router::get_diagnostics,
+            router::set_auto_throttle_enabled,
+            router::set_simulated_fullscreen_throttle,
+            router::run_worker_now,
+            router::optimize_database,
+            router::export_config_json,
+            router::import_config_json,
+            router::create_encrypted_backup,
+            router::restore_encrypted_backup,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

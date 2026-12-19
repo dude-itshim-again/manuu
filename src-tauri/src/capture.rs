@@ -1,6 +1,7 @@
 use crate::db::{self, PrivacyRule};
 use crate::models::ModelPaths;
 use crate::ocr::OfflineOcr;
+use crate::throttle::{self, ThrottleDecision};
 use chrono::Utc;
 use image::imageops::FilterType;
 use image::{DynamicImage, GrayImage, RgbaImage};
@@ -8,13 +9,12 @@ use regex::Regex;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use sysinfo::{CpuRefreshKind, RefreshKind, System};
 
 const IDLE_THRESHOLD_MS: u32 = 10_000;
-const ACTIVE_INTERVAL_SECS: u64 = 5;
 const DHASH_THRESHOLD: u32 = 3;
 const MAX_CAPTURE_WIDTH: u32 = 1920;
 const WEBP_QUALITY: f32 = 75.0;
@@ -25,12 +25,26 @@ const WORKER_SPAWN_COOLDOWN_SECS: u64 = 10;
 #[derive(Clone)]
 pub struct CaptureControl {
     paused: Arc<AtomicBool>,
+    status_label: Arc<Mutex<String>>,
+    ocr_total_ms: Arc<AtomicU64>,
+    ocr_samples: Arc<AtomicU64>,
+    last_cpu_pct: Arc<AtomicU64>,
+}
+
+impl Default for CaptureControl {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CaptureControl {
     pub fn new() -> Self {
         Self {
             paused: Arc::new(AtomicBool::new(false)),
+            status_label: Arc::new(Mutex::new("Active".to_string())),
+            ocr_total_ms: Arc::new(AtomicU64::new(0)),
+            ocr_samples: Arc::new(AtomicU64::new(0)),
+            last_cpu_pct: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -40,7 +54,51 @@ impl CaptureControl {
 
     pub fn toggle(&self) -> bool {
         let prev = self.paused.fetch_xor(true, Ordering::SeqCst);
-        !prev
+        let now_paused = !prev;
+        if let Ok(mut guard) = self.status_label.lock() {
+            *guard = if now_paused {
+                "Manual Pause".to_string()
+            } else {
+                "Active".to_string()
+            };
+        }
+        now_paused
+    }
+
+    pub fn status_label(&self) -> String {
+        self.status_label
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "Active".to_string())
+    }
+
+    pub fn set_status_label(&self, label: String) {
+        if let Ok(mut guard) = self.status_label.lock() {
+            *guard = label;
+        }
+    }
+
+    pub fn record_ocr_duration_ms(&self, ms: u64) {
+        self.ocr_total_ms.fetch_add(ms, Ordering::Relaxed);
+        self.ocr_samples.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn avg_ocr_latency_ms(&self) -> f64 {
+        let samples = self.ocr_samples.load(Ordering::Relaxed);
+        if samples == 0 {
+            0.0
+        } else {
+            self.ocr_total_ms.load(Ordering::Relaxed) as f64 / samples as f64
+        }
+    }
+
+    pub fn set_last_cpu_pct(&self, cpu_pct: f32) {
+        self.last_cpu_pct
+            .store(cpu_pct.max(0.0).round() as u64, Ordering::Relaxed);
+    }
+
+    pub fn last_cpu_pct(&self) -> f32 {
+        self.last_cpu_pct.load(Ordering::Relaxed) as f32
     }
 }
 
@@ -90,7 +148,14 @@ struct ActiveWindowInfo {
     center_y: i32,
 }
 
-pub fn spawn_capture_worker(db_path: PathBuf, captures_dir: PathBuf, control: CaptureControl) {
+pub fn spawn_capture_worker<F>(
+    db_path: PathBuf,
+    captures_dir: PathBuf,
+    control: CaptureControl,
+    on_status_change: F,
+) where
+    F: Fn(&str, &str) + Send + 'static,
+{
     if let Err(e) = std::fs::create_dir_all(&captures_dir) {
         eprintln!("[manuu] Failed to create captures directory: {e}");
         return;
@@ -104,16 +169,42 @@ pub fn spawn_capture_worker(db_path: PathBuf, captures_dir: PathBuf, control: Ca
     let _ = std::thread::Builder::new()
         .name("manuu-capture".to_string())
         .spawn(move || {
-            run_capture_loop(db_path, captures_dir, control, rx);
+            run_capture_loop(db_path, captures_dir, control, rx, on_status_change);
         });
 }
 
-fn run_capture_loop(
+fn format_status_and_tooltip(paused_manual: bool, decision: &ThrottleDecision) -> (String, String) {
+    if paused_manual {
+        return (
+            "Manual Pause".to_string(),
+            "Manuu — Paused (Manual)".to_string(),
+        );
+    }
+    match decision {
+        ThrottleDecision::Active => (
+            "Active".to_string(),
+            "Manuu — Ctrl+Shift+Space | Voice: Ctrl+Shift+V".to_string(),
+        ),
+        ThrottleDecision::PauseCapture(reason) => (
+            format!("Auto-Paused: {reason}"),
+            format!("Manuu — Paused ({reason})"),
+        ),
+        ThrottleDecision::PauseWorkerOnly(reason) => (
+            format!("Throttled: {reason}"),
+            format!("Manuu — Paused ({reason})"),
+        ),
+    }
+}
+
+fn run_capture_loop<F>(
     db_path: PathBuf,
     captures_dir: PathBuf,
     control: CaptureControl,
     rx: mpsc::Receiver<()>,
-) {
+    on_status_change: F,
+) where
+    F: Fn(&str, &str) + Send + 'static,
+{
     #[cfg(windows)]
     unsafe {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
@@ -147,6 +238,7 @@ fn run_capture_loop(
 
     let mut active_worker: Option<Child> = None;
     let mut last_worker_spawn = Instant::now() - Duration::from_secs(WORKER_SPAWN_COOLDOWN_SECS);
+    let mut last_reported_status = String::new();
 
     let ocr = match OfflineOcr::new() {
         Ok(engine) => Some(engine),
@@ -164,8 +256,11 @@ fn run_capture_loop(
     let mut last_capture_at = Instant::now() - Duration::from_secs(10);
 
     loop {
+        let auto_throttle_enabled = db::is_auto_throttle_enabled(&conn);
+        let interval_secs = throttle::recommended_capture_interval_secs(auto_throttle_enabled);
+
         let triggered_by_switch = rx
-            .recv_timeout(Duration::from_secs(ACTIVE_INTERVAL_SECS))
+            .recv_timeout(Duration::from_secs(interval_secs))
             .is_ok();
 
         if triggered_by_switch {
@@ -174,23 +269,43 @@ fn run_capture_loop(
             while rx.try_recv().is_ok() {}
         }
 
-        if let Some(s) = sys.as_mut() {
+        let cpu_pct = if let Some(s) = sys.as_mut() {
             s.refresh_cpu_usage();
+            s.global_cpu_usage()
+        } else {
+            0.0
+        };
+        control.set_last_cpu_pct(cpu_pct);
+
+        let manual_pause = control.is_paused();
+        let decision = if manual_pause {
+            ThrottleDecision::PauseCapture("Manual".to_string())
+        } else {
+            throttle::evaluate_throttle_state(cpu_pct, auto_throttle_enabled)
+        };
+
+        let (status_label, tooltip) = format_status_and_tooltip(manual_pause, &decision);
+        control.set_status_label(status_label.clone());
+        if status_label != last_reported_status {
+            last_reported_status = status_label.clone();
+            on_status_change(&status_label, &tooltip);
         }
 
-        if control.is_paused() {
+        if manual_pause || decision.should_pause_capture() {
             continue;
         }
 
-        if let Some(s) = sys.as_ref() {
-            maybe_spawn_embed_worker(
-                &conn,
-                &db_path,
-                &data_dir,
-                s,
-                &mut active_worker,
-                &mut last_worker_spawn,
-            );
+        if !decision.should_pause_worker() {
+            if let Some(s) = sys.as_ref() {
+                maybe_spawn_embed_worker(
+                    &conn,
+                    &db_path,
+                    &data_dir,
+                    s,
+                    &mut active_worker,
+                    &mut last_worker_spawn,
+                );
+            }
         }
 
         if user_idle_ms() > IDLE_THRESHOLD_MS {
@@ -234,13 +349,17 @@ fn run_capture_loop(
         }
 
         let processed = downscale_if_needed(raw_rgba, MAX_CAPTURE_WIDTH);
+        let ocr_started = Instant::now();
         let ocr_text = match &ocr {
             Some(engine) => match engine.recognize_rgba(
                 processed.width(),
                 processed.height(),
                 processed.as_raw(),
             ) {
-                Ok(text) => text,
+                Ok(text) => {
+                    control.record_ocr_duration_ms(ocr_started.elapsed().as_millis() as u64);
+                    text
+                }
                 Err(err) => {
                     eprintln!("[manuu] OCR recognition failed: {err}");
                     String::new()
@@ -293,6 +412,31 @@ fn run_capture_loop(
     }
 }
 
+fn build_embed_worker_command(
+    worker_exe: &Path,
+    db_path: &Path,
+    data_dir: &Path,
+    batch_size: usize,
+) -> Command {
+    let mut cmd = Command::new(worker_exe);
+    cmd.arg("--db")
+        .arg(db_path)
+        .arg("--data-dir")
+        .arg(data_dir)
+        .arg("--batch")
+        .arg(batch_size.to_string());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(IDLE_PRIORITY_CLASS | CREATE_NO_WINDOW);
+    }
+
+    cmd
+}
+
 fn maybe_spawn_embed_worker(
     conn: &Connection,
     db_path: &Path,
@@ -331,22 +475,7 @@ fn maybe_spawn_embed_worker(
         return;
     };
 
-    let mut cmd = Command::new(worker_exe);
-    cmd.arg("--db")
-        .arg(db_path)
-        .arg("--data-dir")
-        .arg(data_dir)
-        .arg("--batch")
-        .arg("24");
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(IDLE_PRIORITY_CLASS | CREATE_NO_WINDOW);
-    }
-
+    let mut cmd = build_embed_worker_command(&worker_exe, db_path, data_dir, 24);
     if let Ok(child) = cmd.spawn() {
         *active_worker = Some(child);
         *last_worker_spawn = Instant::now();
@@ -365,28 +494,30 @@ pub fn spawn_embed_worker_detached(db_path: &Path, data_dir: &Path) -> Option<Ch
     sys.refresh_cpu_usage();
     std::thread::sleep(Duration::from_millis(220));
     sys.refresh_cpu_usage();
-    if sys.global_cpu_usage() > MAX_CPU_FOR_EMBEDDING_PCT {
+    let cpu = sys.global_cpu_usage();
+    let auto_enabled = db::open_wal_connection(db_path)
+        .map(|c| db::is_auto_throttle_enabled(&c))
+        .unwrap_or(true);
+    if throttle::evaluate_throttle_state(cpu, auto_enabled).should_pause_worker() {
         return None;
     }
 
     let worker_exe = find_embed_worker_exe()?;
-    let mut cmd = Command::new(worker_exe);
-    cmd.arg("--db")
-        .arg(db_path)
-        .arg("--data-dir")
-        .arg(data_dir)
-        .arg("--batch")
-        .arg("24");
+    build_embed_worker_command(&worker_exe, db_path, data_dir, 24)
+        .spawn()
+        .ok()
+}
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(IDLE_PRIORITY_CLASS | CREATE_NO_WINDOW);
+/// Immediately spawns `embed-worker` regardless of battery/CPU schedule (used by Dashboard maintenance).
+pub fn spawn_embed_worker_force(db_path: &Path, data_dir: &Path, batch_size: usize) -> Result<Child, String> {
+    if !ModelPaths::from_data_dir(data_dir).is_ready() {
+        return Err("MobileCLIP2-S0 ONNX models are not downloaded yet.".to_string());
     }
-
-    cmd.spawn().ok()
+    let worker_exe = find_embed_worker_exe()
+        .ok_or_else(|| "embed-worker.exe not found next to main executable.".to_string())?;
+    build_embed_worker_command(&worker_exe, db_path, data_dir, batch_size)
+        .spawn()
+        .map_err(|e| format!("Failed to launch embed-worker: {e}"))
 }
 
 fn find_embed_worker_exe() -> Option<PathBuf> {
@@ -405,12 +536,16 @@ fn find_embed_worker_exe() -> Option<PathBuf> {
     }
 }
 
-fn is_blocked_by_privacy_rules(conn: &Connection, app_name: &str, window_title: &str) -> bool {
+pub fn is_blocked_by_privacy_rules(conn: &Connection, app_name: &str, window_title: &str) -> bool {
     let Ok(rules) = db::load_privacy_rules(conn) else {
         return true; // Fail closed if privacy rules cannot be read.
     };
     let compiled = CompiledRules::from_db_rules(&rules);
     compiled.matches(app_name, window_title)
+}
+
+pub fn foreground_app_and_title() -> Option<(String, String)> {
+    active_foreground_window().map(|w| (w.app_name, w.window_title))
 }
 
 /// Computes a 64-bit difference hash (dHash) over a 9x8 grayscale downscale.

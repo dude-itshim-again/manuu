@@ -58,6 +58,7 @@ fn main() {
         return;
     }
 
+    let started = std::time::Instant::now();
     let conn = match db::open_wal_connection(&db_path) {
         Ok(c) => c,
         Err(e) => {
@@ -190,9 +191,15 @@ fn main() {
         }
     }
 
-    if embedded_captures > 0 || embedded_chunks > 0 {
+    let elapsed_ms = started.elapsed().as_millis();
+    let total_indexed = embedded_captures + embedded_chunks;
+    let _ = db::set_setting(&conn, "last_worker_run_at", &chrono::Utc::now().to_rfc3339());
+    let _ = db::set_setting(&conn, "last_worker_duration_ms", &elapsed_ms.to_string());
+    let _ = db::set_setting(&conn, "last_worker_items", &total_indexed.to_string());
+
+    if total_indexed > 0 {
         eprintln!(
-            "[embed-worker] Indexed {embedded_captures} captures and {embedded_chunks} file chunks; exiting."
+            "[embed-worker] Indexed {embedded_captures} captures and {embedded_chunks} file chunks in {elapsed_ms} ms; exiting."
         );
     }
 }

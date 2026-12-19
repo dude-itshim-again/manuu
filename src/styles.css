@@ -843,3 +843,198 @@ body,
   gap: 6px;
   flex-shrink: 0;
 }
+
+/* Result Kind Badges (Action, Workflow, Clip, File, Screen) */
+.kind-badge {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  flex-shrink: 0;
+}
+
+.kind-action,
+.kind-alias {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.2);
+}
+
+.kind-workflow {
+  color: #d8b4fe;
+  background: rgba(168, 85, 247, 0.22);
+}
+
+.kind-clip {
+  color: #67e8f9;
+  background: rgba(6, 182, 212, 0.2);
+}
+
+.kind-file {
+  color: #a7f3d0;
+  background: rgba(16, 185, 129, 0.2);
+}
+
+.kind-screen {
+  color: #bfdbfe;
+  background: rgba(59, 130, 246, 0.2);
+}
+
+.hint-label {
+  max-width: 180px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.file-icon-box.is-clip {
+  color: #67e8f9;
+  border-color: rgba(34, 211, 238, 0.3);
+}
+
+/* Dashboard Tabs & Workflow Builder */
+.dash-tabs {
+  display: flex;
+  gap: 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  padding-bottom: 10px;
+}
+
+.dash-tab {
+  padding: 7px 14px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: #9ca3af;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.dash-tab.active {
+  background: rgba(79, 70, 229, 0.38);
+  border-color: rgba(129, 140, 248, 0.6);
+  color: #ffffff;
+}
+
+.dash-success {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgba(6, 78, 59, 0.72);
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  color: #a7f3d0;
+  font-size: 12.5px;
+}
+
+.wf-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.25);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.wf-meta-row {
+  display: grid;
+  grid-template-columns: 220px 1fr;
+  gap: 8px;
+}
+
+.wf-steps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.wf-step-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.wf-step-num {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #d1d5db;
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.dash-select {
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #141822;
+  color: #f3f4f6;
+  font-family: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+
+.dash-input.small-num {
+  max-width: 82px;
+}
+
+.dash-input.hint-input {
+  max-width: 170px;
+}
+
+.wf-form-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wf-trigger-badge {
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: rgba(168, 85, 247, 0.24);
+  color: #e9d5ff;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.wf-desc-inline {
+  color: #d1d5db;
+  font-weight: 450;
+}
+
+.privacy-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.diag-status-val {
+  font-size: 14px;
+  line-height: 1.3;
+  word-break: break-word;
+}
+
+.diag-storage-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.backup-controls {
+  align-items: center;
+}
+
+.backup-pass-input {
+  width: 140px;
+  flex: 0 0 auto;
+  padding: 5px 9px;
+  font-size: 12px;
+}
